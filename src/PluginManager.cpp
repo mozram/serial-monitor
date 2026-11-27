@@ -7,6 +7,8 @@ struct __attribute__((visibility("hidden"))) PluginManager::Impl {
     py::scoped_interpreter guard;
     QMap<QString, py::object> plugins;
     QMap<QString, py::object> modules;
+    QStringList pluginNames;
+    PyThreadState *mainThreadState = nullptr;
 };
 
 PluginManager& PluginManager::instance() {
@@ -16,13 +18,18 @@ PluginManager& PluginManager::instance() {
 
 PluginManager::PluginManager() : m_impl(new Impl()) {
     refreshPlugins();
+    m_impl->mainThreadState = PyEval_SaveThread();
 }
 
 PluginManager::~PluginManager() {
+    if (m_impl->mainThreadState) {
+        PyEval_RestoreThread(m_impl->mainThreadState);
+    }
     delete m_impl;
 }
 
 void PluginManager::refreshPlugins() {
+    py::gil_scoped_acquire gil;
     m_impl->plugins.clear();
     m_impl->modules.clear();
     
@@ -53,13 +60,16 @@ void PluginManager::refreshPlugins() {
     } catch (const py::error_already_set& e) {
         qWarning() << "Python error during refresh:" << e.what();
     }
+
+    m_impl->pluginNames = m_impl->plugins.keys();
 }
 
 QStringList PluginManager::pluginNames() const {
-    return m_impl->plugins.keys();
+    return m_impl->pluginNames;
 }
 
 QString PluginManager::decode(const QString& pluginName, const QByteArray& data) {
+    py::gil_scoped_acquire gil;
     if (!m_impl->plugins.contains(pluginName)) return QString::fromUtf8(data);
     
     try {
@@ -71,6 +81,7 @@ QString PluginManager::decode(const QString& pluginName, const QByteArray& data)
 }
 
 QString PluginManager::decodeStream(const QString& pluginName, const QByteArray& data) {
+    py::gil_scoped_acquire gil;
     if (!m_impl->plugins.contains(pluginName)) return QString::fromUtf8(data);
     if (!m_impl->modules.contains(pluginName)) return decode(pluginName, data);
 
@@ -86,6 +97,7 @@ QString PluginManager::decodeStream(const QString& pluginName, const QByteArray&
 }
 
 void PluginManager::resetStream(const QString& pluginName) {
+    py::gil_scoped_acquire gil;
     if (!m_impl->modules.contains(pluginName)) return;
 
     try {

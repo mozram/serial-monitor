@@ -20,6 +20,7 @@
 #include <QRegularExpression>
 #include <QFile>
 #include <QTextStream>
+#include <QDebug>
 
 MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
     initUi();
@@ -56,6 +57,12 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
     connect(m_worker, &SerialWorker::errorOccurred, this, &MainWindow::handleError);
     connect(m_worker, &SerialWorker::connectionStatusChanged, this, &MainWindow::updateConnectionStatus);
 
+    m_decoderThread = new QThread(this);
+    m_decoderWorker = new QObject();
+    m_decoderWorker->moveToThread(m_decoderThread);
+    connect(m_decoderThread, &QThread::finished, m_decoderWorker, &QObject::deleteLater);
+    m_decoderThread->start();
+
     m_serialThread->start();
     refreshPorts();
 }
@@ -63,6 +70,8 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
 MainWindow::~MainWindow() {
     m_serialThread->quit();
     m_serialThread->wait();
+    m_decoderThread->quit();
+    m_decoderThread->wait();
 }
 
 void MainWindow::initUi() {
@@ -364,33 +373,165 @@ void MainWindow::logEvent(const QString &type, const QByteArray &data, bool stre
         m_liveEntriesDuringRebuild.append(entry);
         return;
     }
-    renderEntry(m_logEntries.last());
+    enqueueRenderEntry(entry);
 }
 
-void MainWindow::renderEntry(const LogEntry &entry, bool scroll) {
+void MainWindow::enqueueRenderEntry(const LogEntry &entry, bool scroll) {
+    PendingRenderEntry pending;
+    pending.entry = entry;
+    pending.scroll = scroll;
+    pending.hexMode = m_hexCheck->isChecked();
+    pending.decoderName = m_decoderCombo->currentText();
+
+    const bool streamingRx = entry.streaming && entry.type == "RX";
+    if (entry.type != "INFO" && !pending.hexMode && pending.decoderName != "None") {
+        pending.decoderRequired = true;
+        pending.streamingDecoder = streamingRx;
+        pending.cacheDecoderResult = !streamingRx;
+
+        if (pending.cacheDecoderResult) {
+            const auto decoderCache = m_decoderCache.constFind(pending.decoderName);
+            if (decoderCache != m_decoderCache.cend()) {
+                const auto cached = decoderCache->constFind(entry.data);
+                if (cached != decoderCache->cend()) pending.decodedText = cached.value();
+            }
+        }
+    }
+
+    m_pendingRenderEntries.enqueue(pending);
+    flushPendingRenderEntries();
+}
+
+void MainWindow::flushPendingRenderEntries() {
+    while (!m_pendingRenderEntries.isEmpty()) {
+        PendingRenderEntry &pending = m_pendingRenderEntries.head();
+        if (pending.decoderRequired && !pending.decodedText.has_value()) {
+            if (pending.cacheDecoderResult) {
+                const auto decoderCache = m_decoderCache.constFind(pending.decoderName);
+                if (decoderCache != m_decoderCache.cend()) {
+                    const auto cached = decoderCache->constFind(pending.entry.data);
+                    if (cached != decoderCache->cend()) {
+                        pending.decodedText = cached.value();
+                        continue;
+                    }
+                }
+            }
+
+            if (m_decoderRequestInFlight) return;
+
+            pending.requestId = ++m_nextDecodeRequestId;
+            m_decoderRequestInFlight = true;
+            m_inFlightDecodeId = pending.requestId;
+
+            const quint64 generation = m_decoderGeneration;
+            const quint64 requestId = pending.requestId;
+            const QString decoderName = pending.decoderName;
+            const QByteArray data = pending.entry.data;
+            const bool streaming = pending.streamingDecoder;
+            const bool queued = QMetaObject::invokeMethod(
+                m_decoderWorker,
+                [this, generation, requestId, decoderName, data, streaming]() {
+                    const QString decodedText = streaming
+                        ? PluginManager::instance().decodeStream(decoderName, data)
+                        : PluginManager::instance().decode(decoderName, data);
+                    const bool resultQueued = QMetaObject::invokeMethod(
+                        this,
+                        [this, generation, requestId, decodedText]() {
+                            handleDecodedEntry(generation, requestId, decodedText);
+                        },
+                        Qt::QueuedConnection);
+                    if (!resultQueued) {
+                        qCritical() << "Failed to return decoded serial data to the UI thread.";
+                    }
+                },
+                Qt::QueuedConnection);
+
+            if (!queued) {
+                m_decoderRequestInFlight = false;
+                m_inFlightDecodeId = 0;
+                pending.cacheDecoderResult = false;
+                pending.decodedText = QStringLiteral("[ERROR: failed to queue decoder request]");
+                qCritical() << "Failed to queue serial data for decoder" << decoderName;
+                continue;
+            }
+            return;
+        }
+
+        renderEntry(pending);
+        m_pendingRenderEntries.dequeue();
+    }
+
+    finishRebuildIfReady();
+}
+
+void MainWindow::handleDecodedEntry(quint64 generation, quint64 requestId,
+                                    const QString &decodedText) {
+    if (generation != m_decoderGeneration) return;
+    if (!m_decoderRequestInFlight || requestId != m_inFlightDecodeId) return;
+
+    m_decoderRequestInFlight = false;
+    m_inFlightDecodeId = 0;
+    if (m_pendingRenderEntries.isEmpty()
+        || m_pendingRenderEntries.head().requestId != requestId) {
+        qCritical() << "Decoder response did not match the pending terminal entry.";
+        if (!m_pendingRenderEntries.isEmpty()) {
+            PendingRenderEntry &pending = m_pendingRenderEntries.head();
+            if (pending.decoderRequired && !pending.decodedText.has_value()) {
+                pending.cacheDecoderResult = false;
+                pending.decodedText = QStringLiteral("[ERROR: decoder response mismatch]");
+            }
+        }
+        flushPendingRenderEntries();
+        return;
+    }
+
+    PendingRenderEntry &pending = m_pendingRenderEntries.head();
+    pending.decodedText = decodedText;
+    if (pending.cacheDecoderResult) {
+        QHash<QByteArray, QString> &cache = m_decoderCache[pending.decoderName];
+        if (cache.size() >= 5000) cache.clear();
+        cache.insert(pending.entry.data, decodedText);
+    }
+
+    flushPendingRenderEntries();
+}
+
+void MainWindow::finishRebuildIfReady() {
+    if (!m_rebuilding || !m_rebuildSubmissionComplete
+        || !m_pendingRenderEntries.isEmpty() || m_decoderRequestInFlight) {
+        return;
+    }
+
+    m_rebuilding = false;
+    m_rebuildSubmissionComplete = false;
+    m_terminalDisplay->setUpdatesEnabled(true);
+
+    QList<LogEntry> liveEntries;
+    liveEntries.swap(m_liveEntriesDuringRebuild);
+    for (const LogEntry &entry : liveEntries) {
+        enqueueRenderEntry(entry);
+    }
+
+    m_terminalDisplay->verticalScrollBar()->setValue(
+        m_terminalDisplay->verticalScrollBar()->maximum());
+}
+
+void MainWindow::renderEntry(const PendingRenderEntry &pending) {
+    const LogEntry &entry = pending.entry;
     const bool streamingRx = entry.streaming && entry.type == "RX";
     QString dataText;
     if (entry.type == "INFO") {
         dataText = QString::fromUtf8(entry.data);
-    } else if (m_hexCheck->isChecked()) {
+    } else if (pending.hexMode) {
         dataText = entry.data.toHex(' ').toUpper();
         if (streamingRx && m_terminalLineOpen && !dataText.isEmpty()) dataText.prepend(' ');
     } else {
-        QString currentDecoder = m_decoderCombo->currentText();
-        if (currentDecoder != "None") {
-            if (streamingRx) {
-                dataText = PluginManager::instance().decodeStream(currentDecoder, entry.data);
-            } else {
-                QHash<QByteArray, QString> &cache = m_decoderCache[currentDecoder];
-                auto cached = cache.constFind(entry.data);
-                if (cached != cache.cend()) {
-                    dataText = cached.value();
-                } else {
-                    dataText = PluginManager::instance().decode(currentDecoder, entry.data);
-                    if (cache.size() >= 5000) cache.clear();
-                    cache.insert(entry.data, dataText);
-                }
+        if (pending.decoderName != "None") {
+            if (!pending.decodedText.has_value()) {
+                qCritical() << "Missing decoder output for" << pending.decoderName;
+                return;
             }
+            dataText = pending.decodedText.value();
         } else {
             dataText = QString::fromUtf8(entry.data).replace("\r\n", "\n").replace('\r', '\n');
         }
@@ -440,7 +581,7 @@ void MainWindow::renderEntry(const LogEntry &entry, bool scroll) {
         m_terminalLineOpen = !lineBreakAfter;
     }
 
-    if (scroll && atBottom) {
+    if (pending.scroll && atBottom) {
         m_terminalDisplay->ensureCursorVisible();
         vBar->setValue(vBar->maximum());
     }
@@ -448,11 +589,25 @@ void MainWindow::renderEntry(const LogEntry &entry, bool scroll) {
 
 void MainWindow::rebuildTerminal() {
     const QString currentDecoder = m_decoderCombo->currentText();
-    if (currentDecoder != "None") PluginManager::instance().resetStream(currentDecoder);
+    ++m_decoderGeneration;
+    m_decoderRequestInFlight = false;
+    m_inFlightDecodeId = 0;
+    m_pendingRenderEntries.clear();
+
+    if (currentDecoder != "None") {
+        const bool queued = QMetaObject::invokeMethod(
+            m_decoderWorker,
+            [currentDecoder]() {
+                PluginManager::instance().resetStream(currentDecoder);
+            },
+            Qt::QueuedConnection);
+        if (!queued) qCritical() << "Failed to queue decoder stream reset for" << currentDecoder;
+    }
 
     m_rebuildTimer->stop();
     m_terminalLineOpen = false;
     m_rebuilding = true;
+    m_rebuildSubmissionComplete = false;
     m_rebuildIndex = 0;
     m_rebuildEntries = m_logEntries;
     m_liveEntriesDuringRebuild.clear();
@@ -467,7 +622,7 @@ void MainWindow::rebuildTerminalChunk() {
 
     while (m_rebuildIndex < m_rebuildEntries.size()
            && entriesRendered < entriesPerChunk) {
-        renderEntry(m_rebuildEntries[m_rebuildIndex], false);
+        enqueueRenderEntry(m_rebuildEntries[m_rebuildIndex], false);
         ++m_rebuildIndex;
         ++entriesRendered;
     }
@@ -477,13 +632,8 @@ void MainWindow::rebuildTerminalChunk() {
         return;
     }
 
-    m_rebuilding = false;
-    m_terminalDisplay->setUpdatesEnabled(true);
-    for (const auto &entry : m_liveEntriesDuringRebuild) {
-        renderEntry(entry, false);
-    }
-    m_liveEntriesDuringRebuild.clear();
-    m_terminalDisplay->verticalScrollBar()->setValue(m_terminalDisplay->verticalScrollBar()->maximum());
+    m_rebuildSubmissionComplete = true;
+    finishRebuildIfReady();
 }
 
 void MainWindow::clearTerminal() {

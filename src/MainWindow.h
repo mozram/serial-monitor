@@ -11,6 +11,8 @@
 #include <QTimer>
 #include <QThread>
 #include <QHash>
+#include <QQueue>
+#include <optional>
 #include "SerialWorker.h"
 #include "PluginManager.h"
 
@@ -41,9 +43,26 @@ private slots:
     void clearTerminal();
 
 private:
+    struct PendingRenderEntry {
+        LogEntry entry;
+        quint64 requestId = 0;
+        bool scroll = true;
+        bool hexMode = false;
+        bool decoderRequired = false;
+        bool streamingDecoder = false;
+        bool cacheDecoderResult = false;
+        QString decoderName;
+        std::optional<QString> decodedText;
+    };
+
     void initUi();
     void logEvent(const QString &type, const QByteArray &data, bool streaming = false);
-    void renderEntry(const LogEntry &entry, bool scroll = true);
+    void enqueueRenderEntry(const LogEntry &entry, bool scroll = true);
+    void flushPendingRenderEntries();
+    void handleDecodedEntry(quint64 generation, quint64 requestId,
+                           const QString &decodedText);
+    void finishRebuildIfReady();
+    void renderEntry(const PendingRenderEntry &pending);
 
     // UI Components
     QComboBox *m_portCombo, *m_baudCombo, *m_dataBitsCombo, *m_stopBitsCombo, *m_parityCombo;
@@ -59,7 +78,10 @@ private:
     // Backend
     QThread *m_serialThread;
     SerialWorker *m_worker;
+    QThread *m_decoderThread = nullptr;
+    QObject *m_decoderWorker = nullptr;
     QList<LogEntry> m_logEntries;
+    QQueue<PendingRenderEntry> m_pendingRenderEntries;
     QByteArray m_receiveBuffer;
     QByteArray m_liveRenderBuffer;
     QTimer *m_receiveTimer;
@@ -69,7 +91,12 @@ private:
     QList<LogEntry> m_liveEntriesDuringRebuild;
     QHash<QString, QHash<QByteArray, QString>> m_decoderCache;
     int m_rebuildIndex = 0;
+    quint64 m_decoderGeneration = 0;
+    quint64 m_nextDecodeRequestId = 0;
+    quint64 m_inFlightDecodeId = 0;
     bool m_rebuilding = false;
+    bool m_rebuildSubmissionComplete = false;
+    bool m_decoderRequestInFlight = false;
     bool m_terminalLineOpen = false;
     bool m_isConnected = false;
 };

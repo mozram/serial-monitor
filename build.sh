@@ -2,6 +2,6 @@
 set -e
 mkdir -p build
 cd build
-cmake ..
+cmake -DCMAKE_BUILD_TYPE=Release ..
 cmake --build . --config Release
 echo "Build Successful!"
