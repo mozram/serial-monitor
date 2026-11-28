@@ -54,4 +54,4 @@ def decode_serial(raw_bytes: bytes) -> str:
 Select your plugin from the **"Decoder"** dropdown in the UI to apply it to live and historical data.
 
 ## Exporting Logs
-The application supports viewport-accurate exporting. Use the **"Export to File"** button to save exactly what is visible in the terminal (respecting your current mode and display settings).
+The terminal shows the most recent 5,000 text blocks, while the full raw session history is retained in memory until you clear it or close the application. Use **"Export to File"** to export the complete history in the currently selected decoder or Hex mode. If decoding is still catching up, wait for it to finish before exporting. Memory usage grows with the length of the session.

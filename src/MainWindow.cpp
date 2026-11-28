@@ -19,7 +19,9 @@
 #include <QPalette>
 #include <QRegularExpression>
 #include <QFile>
+#include <QSaveFile>
 #include <QTextStream>
+#include <QStringConverter>
 #include <QDebug>
 
 MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
@@ -368,7 +370,6 @@ void MainWindow::sendData() {
 void MainWindow::logEvent(const QString &type, const QByteArray &data, bool streaming) {
     LogEntry entry = { type, data, streaming };
     m_logEntries.append(entry);
-    if (m_logEntries.size() > 5000) m_logEntries.removeFirst();
     if (m_rebuilding) {
         m_liveEntriesDuringRebuild.append(entry);
         return;
@@ -568,15 +569,21 @@ void MainWindow::renderEntry(const PendingRenderEntry &pending) {
 
         // 1. Terminal Panel Insertion
         if (!continuesLine) {
-            if (!termCursor.atBlockStart()) termCursor.insertBlock(blockFormat);
-            else termCursor.setBlockFormat(blockFormat);
+            if (!termCursor.atBlockStart()) {
+                termCursor.insertBlock(blockFormat);
+                m_fullRenderedLog.append('\n');
+            } else {
+                termCursor.setBlockFormat(blockFormat);
+            }
         }
 
         termCursor.insertText(line, terminalFormat);
+        m_fullRenderedLog.append(line);
 
         const bool lineBreakAfter = i + 1 < lines.size() || endsWithNewline;
         if (lineBreakAfter) {
             termCursor.insertBlock(blockFormat);
+            m_fullRenderedLog.append('\n');
         }
         m_terminalLineOpen = !lineBreakAfter;
     }
@@ -609,8 +616,9 @@ void MainWindow::rebuildTerminal() {
     m_rebuilding = true;
     m_rebuildSubmissionComplete = false;
     m_rebuildIndex = 0;
-    m_rebuildEntries = m_logEntries;
+    m_rebuildEntryCount = m_logEntries.size();
     m_liveEntriesDuringRebuild.clear();
+    m_fullRenderedLog.clear();
     m_terminalDisplay->setUpdatesEnabled(false);
     m_terminalDisplay->clear();
     m_rebuildTimer->start(1);
@@ -620,14 +628,14 @@ void MainWindow::rebuildTerminalChunk() {
     constexpr int entriesPerChunk = 20;
     int entriesRendered = 0;
 
-    while (m_rebuildIndex < m_rebuildEntries.size()
+    while (m_rebuildIndex < m_rebuildEntryCount
            && entriesRendered < entriesPerChunk) {
-        enqueueRenderEntry(m_rebuildEntries[m_rebuildIndex], false);
+        enqueueRenderEntry(m_logEntries[m_rebuildIndex], false);
         ++m_rebuildIndex;
         ++entriesRendered;
     }
 
-    if (m_rebuildIndex < m_rebuildEntries.size()) {
+    if (m_rebuildIndex < m_rebuildEntryCount) {
         m_rebuildTimer->start(8);
         return;
     }
@@ -643,13 +651,57 @@ void MainWindow::clearTerminal() {
 }
 
 void MainWindow::exportLogs() {
-    QString path = QFileDialog::getSaveFileName(this, "Export Logs",
-                   QStandardPaths::writableLocation(QStandardPaths::HomeLocation), "Text Files (*.txt)");
-    if (!path.isEmpty()) {
-        QFile file(path);
-        if (file.open(QIODevice::WriteOnly | QIODevice::Text)) {
-            file.write(m_terminalDisplay->toPlainText().toUtf8());
-        }
+    const auto flushReceiveBuffers = [this]() {
+        m_receiveTimer->stop();
+        m_liveRenderTimer->stop();
+        flushReceiveBuffer();
+        flushLiveRenderBuffer();
+    };
+    const auto isReadyToExport = [this]() {
+        return !m_rebuilding && !m_decoderRequestInFlight
+            && m_pendingRenderEntries.isEmpty();
+    };
+    const auto showNotReadyMessage = [this]() {
+        statusBar()->showMessage(
+            "Decoder is still processing data. Wait for it to catch up, then export again.",
+            5000);
+    };
+
+    flushReceiveBuffers();
+    if (!isReadyToExport()) {
+        showNotReadyMessage();
+        return;
+    }
+
+    const QString path = QFileDialog::getSaveFileName(
+        this, "Export Logs", QStandardPaths::writableLocation(QStandardPaths::HomeLocation),
+        "Text Files (*.txt)");
+    if (path.isEmpty()) return;
+
+    flushReceiveBuffers();
+    if (!isReadyToExport()) {
+        showNotReadyMessage();
+        return;
+    }
+
+    QSaveFile file(path);
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Text)) {
+        QMessageBox::warning(this, "Export Error", file.errorString());
+        return;
+    }
+
+    QTextStream out(&file);
+    out.setEncoding(QStringConverter::Utf8);
+    out << m_fullRenderedLog;
+    out.flush();
+    if (out.status() != QTextStream::Ok) {
+        const QString error = file.errorString();
+        file.cancelWriting();
+        QMessageBox::warning(this, "Export Error", error);
+        return;
+    }
+    if (!file.commit()) {
+        QMessageBox::warning(this, "Export Error", file.errorString());
     }
 }
 
