@@ -1,0 +1,216 @@
+name: Build & Release Windows Binary
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Qt 6.8.0 (MinGW)
+        id: install-qt
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.8.0'
+          host: 'windows'
+          target: 'desktop'
+          arch: 'win64_mingw'
+          modules: 'qtserialport'
+          tools: 'tools_mingw90 tools_ninja tools_cmake'
+          cache: 'true'
+
+      - name: Configure and build
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          QT_ROOT_UNIX="$(cygpath -u "$QT_ROOT_DIR")"
+          QT_ROOT_WIN="$(cygpath -m "$QT_ROOT_DIR")"
+          TOOLS_UNIX="$(cygpath -u "$IQTA_TOOLS")"
+
+          MINGW_UNIX="$(find "$TOOLS_UNIX" -maxdepth 1 -type d -name "mingw*" | head -n 1)"
+          if [ -z "$MINGW_UNIX" ]; then
+            echo "Failed to locate MinGW toolchain under $TOOLS_UNIX" >&2
+            exit 1
+          fi
+          MINGW_WIN="$(cygpath -m "$MINGW_UNIX")"
+
+          CMAKE_BIN="$(find "$TOOLS_UNIX" -maxdepth 3 -type f -name "cmake.exe" | head -n 1 || true)"
+          NINJA_BIN="$(find "$TOOLS_UNIX" -maxdepth 3 -type f -name "ninja.exe" | head -n 1 || true)"
+          if [ -n "$CMAKE_BIN" ]; then
+            export PATH="$(dirname "$CMAKE_BIN"):$PATH"
+          fi
+          if [ -n "$NINJA_BIN" ]; then
+            export PATH="$(dirname "$NINJA_BIN"):$PATH"
+          fi
+          export PATH="$QT_ROOT_UNIX/bin:$MINGW_UNIX/bin:$PATH"
+
+          # Force CMake to use MinGW's bundled Python instead of runner/setup-python MSVC builds
+          PYTHON_EXE="$(find "$MINGW_UNIX/opt/bin" -maxdepth 1 -type f -name "python3*.exe" | head -n 1)"
+          PYTHON_INC="$(find "$MINGW_UNIX/opt/include" -maxdepth 1 -type d -name "python3*" | head -n 1)"
+          PYTHON_LIB="$(find "$MINGW_UNIX/opt/lib" -maxdepth 1 -type f -name "libpython3*.dll.a" | head -n 1)"
+          if [ -z "$PYTHON_EXE" ] || [ -z "$PYTHON_INC" ] || [ -z "$PYTHON_LIB" ]; then
+            echo "Failed to locate MinGW Python runtime/headers under $MINGW_UNIX/opt" >&2
+            exit 1
+          fi
+
+          PYBIND11_DIR="$(cygpath -u "$RUNNER_TEMP")/pybind11-src"
+          rm -rf "$PYBIND11_DIR"
+          git clone --depth 1 --branch v2.12.0 https://github.com/pybind/pybind11.git "$PYBIND11_DIR"
+
+          CMAKE_ARGS=(
+            -S .
+            -B build_windows
+            -G Ninja
+            -DCMAKE_BUILD_TYPE=Release
+            -DCMAKE_TOOLCHAIN_FILE="${QT_ROOT_WIN}/lib/cmake/Qt6/qt.toolchain.cmake"
+            -DCMAKE_C_COMPILER="${MINGW_WIN}/bin/gcc.exe"
+            -DCMAKE_CXX_COMPILER="${MINGW_WIN}/bin/g++.exe"
+            -DFETCHCONTENT_SOURCE_DIR_PYBIND11="$(cygpath -m "$PYBIND11_DIR")"
+            -DPYBIND11_FINDPYTHON=ON
+            -DPython_ROOT_DIR="${MINGW_WIN}/opt"
+            -DPython_FIND_REGISTRY=NEVER
+            -DPython_FIND_STRATEGY=LOCATION
+            -DPython_EXECUTABLE="$(cygpath -m "$PYTHON_EXE")"
+            -DPython_INCLUDE_DIR="$(cygpath -m "$PYTHON_INC")"
+            -DPython_LIBRARY="$(cygpath -m "$PYTHON_LIB")"
+          )
+          if [ -n "$NINJA_BIN" ]; then
+            CMAKE_ARGS+=(-DCMAKE_MAKE_PROGRAM="$(cygpath -m "$NINJA_BIN")")
+          fi
+
+          cmake "${CMAKE_ARGS[@]}"
+          cmake --build build_windows --parallel
+
+      - name: Deploy Qt, MinGW, and Python runtime files
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          QT_ROOT_UNIX="$(cygpath -u "$QT_ROOT_DIR")"
+          TOOLS_UNIX="$(cygpath -u "$IQTA_TOOLS")"
+          MINGW_UNIX="$(find "$TOOLS_UNIX" -maxdepth 1 -type d -name "mingw*" | head -n 1)"
+
+          export PATH="$QT_ROOT_UNIX/bin:$MINGW_UNIX/bin:$PATH"
+
+          DIST_DIR="build_windows/dist"
+          rm -rf "$DIST_DIR"
+          mkdir -p "$DIST_DIR"
+          cp build_windows/serial-terminal-qt.exe "$DIST_DIR/"
+
+          "$QT_ROOT_UNIX/bin/windeployqt.exe" --compiler-runtime "$DIST_DIR/serial-terminal-qt.exe"
+
+          # Ensure libssp-0.dll is present (linked via -lssp for MinGW, often missed by windeployqt)
+          LIBSSP="$(find "$MINGW_UNIX" -type f -name "libssp-0.dll" | head -n 1)"
+          if [ -z "$LIBSSP" ]; then
+            echo "libssp-0.dll not found under $MINGW_UNIX" >&2
+            exit 1
+          fi
+          cp "$LIBSSP" "$DIST_DIR/"
+
+          # Copy Python runtime DLL and standard library
+          LIBPYTHON="$(find "$MINGW_UNIX/opt" -type f -name "libpython3*.dll" | head -n 1)"
+          if [ -z "$LIBPYTHON" ]; then
+            echo "libpython3*.dll not found under $MINGW_UNIX/opt" >&2
+            exit 1
+          fi
+          cp "$LIBPYTHON" "$DIST_DIR/"
+
+          PYTHON_LIB_DIR="$(find "$MINGW_UNIX/opt/lib" -maxdepth 1 -type d -name "python3*" | head -n 1)"
+          if [ -z "$PYTHON_LIB_DIR" ]; then
+            echo "Python stdlib directory not found under $MINGW_UNIX/opt/lib" >&2
+            exit 1
+          fi
+          PYTHON_LIB_NAME="$(basename "$PYTHON_LIB_DIR")"
+          mkdir -p "$DIST_DIR/lib/$PYTHON_LIB_NAME"
+          cp -r "$PYTHON_LIB_DIR"/* "$DIST_DIR/lib/$PYTHON_LIB_NAME/"
+
+          # Verify essential deployed files exist
+          for required in serial-terminal-qt.exe Qt6Core.dll Qt6SerialPort.dll libssp-0.dll; do
+            if [ ! -f "$DIST_DIR/$required" ]; then
+              echo "Missing required deployed file: $required" >&2
+              exit 1
+            fi
+          done
+
+      - name: Package ZIP and portable SFX executable
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if command -v 7z >/dev/null 2>&1; then
+            SEVENZIP="7z"
+          elif [ -x "/c/Program Files/7-Zip/7z.exe" ]; then
+            SEVENZIP="/c/Program Files/7-Zip/7z.exe"
+          else
+            echo "7-Zip executable not found" >&2
+            exit 1
+          fi
+
+          SFX_TMP="$(cygpath -u "$RUNNER_TEMP")/sfx"
+          SFX_TMP_WIN="$(cygpath -m "$SFX_TMP")"
+          rm -rf "$SFX_TMP"
+          mkdir -p "$SFX_TMP"
+
+          curl -fsSL -o "$SFX_TMP/lzma.7z" https://www.7-zip.org/a/lzma2301.7z
+          "$SEVENZIP" x "${SFX_TMP_WIN}/lzma.7z" -o"${SFX_TMP_WIN}/lzma" bin/7zSD.sfx -y > /dev/null
+
+          curl -fsSL -o "$SFX_TMP/rcedit.exe" https://github.com/electron/rcedit/releases/download/v2.0.0/rcedit-x64.exe
+
+          cat << 'XML' > "$SFX_TMP/manifest.xml"
+          <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+          <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+            <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+              <security>
+                <requestedPrivileges>
+                  <requestedExecutionLevel level="asInvoker" uiAccess="false"/>
+                </requestedPrivileges>
+              </security>
+            </trustInfo>
+          </assembly>
+          XML
+
+          (
+            cd "$SFX_TMP"
+            ./rcedit.exe lzma/bin/7zSD.sfx --application-manifest manifest.xml
+          )
+
+          OUT_DIR="$(pwd)/build_windows"
+          OUT_DIR_WIN="$(cygpath -m "$OUT_DIR")"
+          (
+            cd "$OUT_DIR/dist"
+            "$SEVENZIP" a -tzip "${OUT_DIR_WIN}/serial-monitor-windows.zip" * > /dev/null
+            "$SEVENZIP" a -r "${SFX_TMP_WIN}/release.7z" * > /dev/null
+          )
+
+          printf ';!@Install@!UTF-8!\nTitle="Serial Monitor"\nRunProgram="serial-terminal-qt.exe"\n;!@InstallEnd@!\n' > "$SFX_TMP/config.txt"
+          cat "$SFX_TMP/lzma/bin/7zSD.sfx" "$SFX_TMP/config.txt" "$SFX_TMP/release.7z" > "$OUT_DIR/serial-monitor-portable.exe"
+
+          ls -lh "$OUT_DIR/serial-monitor-windows.zip" "$OUT_DIR/serial-monitor-portable.exe"
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: serial-monitor-windows
+          path: |
+            build_windows/serial-monitor-portable.exe
+            build_windows/serial-monitor-windows.zip
+
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            build_windows/serial-monitor-portable.exe
+            build_windows/serial-monitor-windows.zip
