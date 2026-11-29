@@ -1,6 +1,6 @@
 # Image: stateoftheartio/qt6:6.7-mingw-aqt
 
-FROM ubuntu:24.04
+FROM ubuntu:26.04
 
 # Just version "2.0.6" for example
 ARG AQT_VERSION=3.3.0
@@ -22,7 +22,8 @@ ENV DEBIAN_FRONTEND=noninteractive \
 COPY get_qt.sh install_packages.sh /tmp/
 
 # Install required packages, add group & user + sudo
-RUN apt update && apt install -y --no-install-suggests --no-install-recommends locales sudo && \
+RUN echo 'Acquire::ForceIPv4 "true";' > /etc/apt/apt.conf.d/99force-ipv4 && \
+    apt update && apt install -y --no-install-suggests --no-install-recommends locales sudo && \
     sudo apt -qq clean && rm -rf /var/lib/apt/lists/* && \
     groupadd -r user && useradd -m -g user user && \
     echo 'user ALL=NOPASSWD: ALL' > /etc/sudoers.d/user
