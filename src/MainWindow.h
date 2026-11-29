@@ -3,6 +3,8 @@
 
 #include <QMainWindow>
 #include <QPlainTextEdit>
+#include <QResizeEvent>
+#include <QTextCursor>
 #include <QComboBox>
 #include <QPushButton>
 #include <QRadioButton>
@@ -20,6 +22,10 @@ struct LogEntry {
     QString type; // RX, TX, INFO
     QByteArray data;
     bool streaming = false;
+    QString decodedText;
+    QString decodedDecoder;
+    bool decodedTextAvailable = false;
+    bool lineOpenAfter = false;
 };
 
 class MainWindow : public QMainWindow {
@@ -27,6 +33,10 @@ class MainWindow : public QMainWindow {
 public:
     MainWindow(QWidget *parent = nullptr);
     ~MainWindow();
+    void connectToPort(const QString &portName);
+
+protected:
+    void resizeEvent(QResizeEvent *event) override;
 
 private slots:
     void refreshPorts();
@@ -39,12 +49,14 @@ private slots:
     void flushLiveRenderBuffer();
     void rebuildTerminal();
     void rebuildTerminalChunk();
+    void loadOlderHistoryPage();
     void exportLogs();
     void clearTerminal();
 
 private:
     struct PendingRenderEntry {
         LogEntry entry;
+        qsizetype historyIndex = -1;
         quint64 requestId = 0;
         bool scroll = true;
         bool hexMode = false;
@@ -57,12 +69,26 @@ private:
 
     void initUi();
     void logEvent(const QString &type, const QByteArray &data, bool streaming = false);
-    void enqueueRenderEntry(const LogEntry &entry, bool scroll = true);
+    void enqueueRenderEntry(const LogEntry &entry, qsizetype historyIndex,
+                            bool scroll = true);
     void flushPendingRenderEntries();
     void handleDecodedEntry(quint64 generation, quint64 requestId,
                            const QString &decodedText);
     void finishRebuildIfReady();
     void renderEntry(const PendingRenderEntry &pending);
+    void requestPortConnection(const QString &portName);
+    QString formatEntryText(const LogEntry &entry, bool hexMode,
+                            const QString &decoderName, const QString &decodedText,
+                            bool &lineOpen) const;
+    bool lineOpenAfterEntry(const LogEntry &entry, bool hexMode,
+                            const QString &decoderName, const QString &decodedText,
+                            bool lineOpen) const;
+    qsizetype historyPageStart(qsizetype endIndex, int screenMultiplier = 3) const;
+    void loadRecentHistoryPage(qsizetype endIndex);
+    void ensureScrollableHistoryIfNeeded();
+    void layoutInsertedBlocks(int startPosition, int endPosition);
+    void insertHistoryText(QTextCursor &cursor, const QString &text,
+                           const QString &entryType);
 
     // UI Components
     QComboBox *m_portCombo, *m_baudCombo, *m_dataBitsCombo, *m_stopBitsCombo, *m_parityCombo;
@@ -81,23 +107,28 @@ private:
     QThread *m_decoderThread = nullptr;
     QObject *m_decoderWorker = nullptr;
     QList<LogEntry> m_logEntries;
-    QString m_fullRenderedLog;
     QQueue<PendingRenderEntry> m_pendingRenderEntries;
     QByteArray m_receiveBuffer;
     QByteArray m_liveRenderBuffer;
     QTimer *m_receiveTimer;
     QTimer *m_liveRenderTimer;
     QTimer *m_rebuildTimer;
-    QList<LogEntry> m_liveEntriesDuringRebuild;
+    QList<qsizetype> m_liveEntriesDuringRebuild;
     QHash<QString, QHash<QByteArray, QString>> m_decoderCache;
+    qsizetype m_displayStartIndex = 0;
+    qsizetype m_displayEndIndex = 0;
+    qsizetype m_lastProcessedHistoryEnd = 0;
     qsizetype m_rebuildEntryCount = 0;
     qsizetype m_rebuildIndex = 0;
+    QString m_commandLinePort;
     quint64 m_decoderGeneration = 0;
     quint64 m_nextDecodeRequestId = 0;
     quint64 m_inFlightDecodeId = 0;
     bool m_rebuilding = false;
     bool m_rebuildSubmissionComplete = false;
     bool m_decoderRequestInFlight = false;
+    bool m_rebuildLineOpen = false;
+    bool m_loadingHistoryPage = false;
     bool m_terminalLineOpen = false;
     bool m_isConnected = false;
 };

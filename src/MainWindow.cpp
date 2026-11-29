@@ -10,11 +10,13 @@
 #include <QStatusBar>
 #include <QScrollBar>
 #include <QTextBlockFormat>
+#include <QTextBlock>
 #include <QTextCharFormat>
 #include <QTextCursor>
 #include <QTextOption>
 #include <QBrush>
 #include <QColor>
+#include <QAbstractTextDocumentLayout>
 #include <QLineEdit>
 #include <QPalette>
 #include <QRegularExpression>
@@ -76,6 +78,11 @@ MainWindow::~MainWindow() {
     m_decoderThread->wait();
 }
 
+void MainWindow::resizeEvent(QResizeEvent *event) {
+    QMainWindow::resizeEvent(event);
+    QTimer::singleShot(0, this, &MainWindow::ensureScrollableHistoryIfNeeded);
+}
+
 void MainWindow::initUi() {
     QWidget *central = new QWidget(this);
     setCentralWidget(central);
@@ -88,6 +95,8 @@ void MainWindow::initUi() {
 
     m_portCombo = new QComboBox(this);
     m_portCombo->setToolTip("Select the serial port to connect to.");
+    connect(m_portCombo, QOverload<int>::of(&QComboBox::activated), this,
+            [this](int) { m_commandLinePort.clear(); });
     QPushButton *refreshBtn = new QPushButton("Refresh", this);
     refreshBtn->setToolTip("Refresh the list of available serial ports.");
     connect(refreshBtn, &QPushButton::clicked, this, &MainWindow::refreshPorts);
@@ -183,7 +192,18 @@ void MainWindow::initUi() {
     m_terminalDisplay->setFrameStyle(QFrame::NoFrame);
     m_terminalDisplay->document()->setDocumentMargin(0);
     m_terminalDisplay->viewport()->setContentsMargins(0, 0, 0, 0);
-    m_terminalDisplay->document()->setMaximumBlockCount(5000);
+    m_terminalDisplay->document()->setMaximumBlockCount(0);
+    connect(m_terminalDisplay->verticalScrollBar(), &QScrollBar::valueChanged,
+            this, [this](int value) {
+                const QScrollBar *scrollBar = m_terminalDisplay->verticalScrollBar();
+                if (m_loadingHistoryPage || m_rebuilding) return;
+                if (value <= scrollBar->minimum() + 1) {
+                    loadOlderHistoryPage();
+                } else if (value >= scrollBar->maximum() - 1
+                           && m_displayEndIndex < m_lastProcessedHistoryEnd) {
+                    loadRecentHistoryPage(m_lastProcessedHistoryEnd);
+                }
+            });
 
     mainLayout->addWidget(m_terminalDisplay);
 
@@ -277,11 +297,38 @@ void MainWindow::toggleConnection() {
     if (m_isConnected) {
         QMetaObject::invokeMethod(m_worker, "disconnectPort");
     } else {
-        QString port = m_portCombo->currentData().toString();
-        int baud = m_baudCombo->currentText().toInt();
-        QMetaObject::invokeMethod(m_worker, "connectPort",
-                                 Q_ARG(QString, port), Q_ARG(int, baud),
-                                 Q_ARG(int, 8), Q_ARG(int, 1), Q_ARG(int, 0));
+        const QString port = m_commandLinePort.isEmpty()
+            ? m_portCombo->currentData().toString()
+            : m_commandLinePort;
+        if (port.isEmpty()) {
+            QMessageBox::warning(
+                this, "Port Error",
+                "Select a detected serial port or start the application with --port <device>.");
+            return;
+        }
+
+        requestPortConnection(port);
+    }
+}
+
+void MainWindow::connectToPort(const QString &portName) {
+    if (portName.isEmpty()) {
+        QMessageBox::warning(this, "Port Error", "The --port value cannot be empty.");
+        return;
+    }
+
+    m_commandLinePort = portName;
+    requestPortConnection(portName);
+}
+
+void MainWindow::requestPortConnection(const QString &portName) {
+    const int baud = m_baudCombo->currentText().toInt();
+    const bool queued = QMetaObject::invokeMethod(
+        m_worker, "connectPort", Q_ARG(QString, portName), Q_ARG(int, baud),
+        Q_ARG(int, 8), Q_ARG(int, 1), Q_ARG(int, 0));
+    if (!queued) {
+        qCritical() << "Failed to queue serial connection request for" << portName;
+        statusBar()->showMessage("Failed to queue serial connection request.");
     }
 }
 
@@ -369,17 +416,20 @@ void MainWindow::sendData() {
 
 void MainWindow::logEvent(const QString &type, const QByteArray &data, bool streaming) {
     LogEntry entry = { type, data, streaming };
+    const qsizetype historyIndex = m_logEntries.size();
     m_logEntries.append(entry);
     if (m_rebuilding) {
-        m_liveEntriesDuringRebuild.append(entry);
+        m_liveEntriesDuringRebuild.append(historyIndex);
         return;
     }
-    enqueueRenderEntry(entry);
+    enqueueRenderEntry(entry, historyIndex);
 }
 
-void MainWindow::enqueueRenderEntry(const LogEntry &entry, bool scroll) {
+void MainWindow::enqueueRenderEntry(const LogEntry &entry, qsizetype historyIndex,
+                                    bool scroll) {
     PendingRenderEntry pending;
     pending.entry = entry;
+    pending.historyIndex = historyIndex;
     pending.scroll = scroll;
     pending.hexMode = m_hexCheck->isChecked();
     pending.decoderName = m_decoderCombo->currentText();
@@ -488,6 +538,12 @@ void MainWindow::handleDecodedEntry(quint64 generation, quint64 requestId,
 
     PendingRenderEntry &pending = m_pendingRenderEntries.head();
     pending.decodedText = decodedText;
+    if (pending.historyIndex >= 0 && pending.historyIndex < m_logEntries.size()) {
+        LogEntry &historyEntry = m_logEntries[pending.historyIndex];
+        historyEntry.decodedText = decodedText;
+        historyEntry.decodedDecoder = pending.decoderName;
+        historyEntry.decodedTextAvailable = true;
+    }
     if (pending.cacheDecoderResult) {
         QHash<QByteArray, QString> &cache = m_decoderCache[pending.decoderName];
         if (cache.size() >= 5000) cache.clear();
@@ -505,12 +561,15 @@ void MainWindow::finishRebuildIfReady() {
 
     m_rebuilding = false;
     m_rebuildSubmissionComplete = false;
-    m_terminalDisplay->setUpdatesEnabled(true);
 
-    QList<LogEntry> liveEntries;
+    loadRecentHistoryPage(m_rebuildEntryCount);
+
+    QList<qsizetype> liveEntries;
     liveEntries.swap(m_liveEntriesDuringRebuild);
-    for (const LogEntry &entry : liveEntries) {
-        enqueueRenderEntry(entry);
+    for (const qsizetype historyIndex : liveEntries) {
+        if (historyIndex >= 0 && historyIndex < m_logEntries.size()) {
+            enqueueRenderEntry(m_logEntries[historyIndex], historyIndex);
+        }
     }
 
     m_terminalDisplay->verticalScrollBar()->setValue(
@@ -519,29 +578,451 @@ void MainWindow::finishRebuildIfReady() {
 
 void MainWindow::renderEntry(const PendingRenderEntry &pending) {
     const LogEntry &entry = pending.entry;
+    const qsizetype historyIndex = pending.historyIndex;
+    const QString decodedText = pending.decodedText.value_or(QString());
+
+    if (pending.decoderName != "None" && !pending.hexMode && entry.type != "INFO"
+        && !pending.decodedText.has_value()) {
+        qCritical() << "Missing decoder output for" << pending.decoderName;
+        return;
+    }
+
+    if (historyIndex >= 0 && historyIndex < m_logEntries.size()
+        && pending.decodedText.has_value()) {
+        LogEntry &historyEntry = m_logEntries[historyIndex];
+        historyEntry.decodedText = decodedText;
+        historyEntry.decodedDecoder = pending.decoderName;
+        historyEntry.decodedTextAvailable = true;
+    }
+
+    if (m_rebuilding) {
+        m_rebuildLineOpen = lineOpenAfterEntry(
+            entry, pending.hexMode, pending.decoderName, decodedText, m_rebuildLineOpen);
+        if (historyIndex >= 0 && historyIndex < m_logEntries.size()) {
+            m_logEntries[historyIndex].lineOpenAfter = m_rebuildLineOpen;
+            m_lastProcessedHistoryEnd = qMax(m_lastProcessedHistoryEnd, historyIndex + 1);
+        }
+        return;
+    }
+
+    bool atBottom = false;
+    QScrollBar *vBar = m_terminalDisplay->verticalScrollBar();
+    atBottom = vBar->value() >= (vBar->maximum() - 10);
+
+    if (historyIndex >= 0 && historyIndex < m_logEntries.size()) {
+        const bool previousLineOpen = historyIndex == 0
+            ? false
+            : m_logEntries[historyIndex - 1].lineOpenAfter;
+        m_logEntries[historyIndex].lineOpenAfter = lineOpenAfterEntry(
+            entry, pending.hexMode, pending.decoderName, decodedText, previousLineOpen);
+        m_lastProcessedHistoryEnd = qMax(m_lastProcessedHistoryEnd, historyIndex + 1);
+
+        if (!m_loadingHistoryPage && historyIndex >= m_displayEndIndex) {
+            if (!atBottom) return;
+            if (historyIndex > m_displayEndIndex) {
+                loadRecentHistoryPage(historyIndex + 1);
+                return;
+            }
+        }
+    }
+
+    bool lineOpen = m_terminalLineOpen;
+    const QString renderedText = formatEntryText(
+        entry, pending.hexMode, pending.decoderName, decodedText, lineOpen);
+    m_terminalLineOpen = lineOpen;
+
+    if (historyIndex >= 0 && historyIndex < m_logEntries.size()) {
+        m_logEntries[historyIndex].lineOpenAfter = lineOpen;
+        if (historyIndex == m_displayEndIndex) ++m_displayEndIndex;
+    }
+
+    QTextCursor termCursor(m_terminalDisplay->document());
+    termCursor.movePosition(QTextCursor::End);
+    insertHistoryText(termCursor, renderedText, entry.type);
+
+    if (pending.scroll && atBottom) {
+        m_terminalDisplay->ensureCursorVisible();
+        vBar->setValue(vBar->maximum());
+
+        const qsizetype trimTargetStart = historyPageStart(m_displayEndIndex, 6);
+        if (trimTargetStart > m_displayStartIndex) {
+            loadRecentHistoryPage(m_displayEndIndex);
+        }
+    }
+}
+
+QString MainWindow::formatEntryText(const LogEntry &entry, bool hexMode,
+                                    const QString &decoderName,
+                                    const QString &decodedText,
+                                    bool &lineOpen) const {
     const bool streamingRx = entry.streaming && entry.type == "RX";
     QString dataText;
     if (entry.type == "INFO") {
         dataText = QString::fromUtf8(entry.data);
-    } else if (pending.hexMode) {
+    } else if (hexMode) {
         dataText = entry.data.toHex(' ').toUpper();
-        if (streamingRx && m_terminalLineOpen && !dataText.isEmpty()) dataText.prepend(' ');
+        if (streamingRx && lineOpen && !dataText.isEmpty()) dataText.prepend(' ');
     } else {
-        if (pending.decoderName != "None") {
-            if (!pending.decodedText.has_value()) {
-                qCritical() << "Missing decoder output for" << pending.decoderName;
-                return;
-            }
-            dataText = pending.decodedText.value();
+        if (decoderName != "None") {
+            dataText = decodedText;
         } else {
             dataText = QString::fromUtf8(entry.data).replace("\r\n", "\n").replace('\r', '\n');
         }
     }
-    if (streamingRx && dataText.isEmpty()) return;
+    if (streamingRx && dataText.isEmpty()) return {};
     if (!streamingRx && !dataText.endsWith('\n')) dataText.append('\n');
     const bool endsWithNewline = dataText.endsWith('\n');
 
-    const QColor textColor = entry.type == "TX"
+    QStringList lines = dataText.split('\n');
+    if (endsWithNewline) lines.removeLast();
+    if (lines.isEmpty()) lines.append("");
+
+    QString renderedText;
+    for (int i = 0; i < lines.size(); ++i) {
+        const bool continuesLine = streamingRx && i == 0 && lineOpen;
+        if (!continuesLine && lineOpen) renderedText.append('\n');
+        renderedText.append(lines[i]);
+
+        const bool lineBreakAfter = i + 1 < lines.size() || endsWithNewline;
+        if (lineBreakAfter) {
+            renderedText.append('\n');
+        }
+        lineOpen = !lineBreakAfter;
+    }
+
+    return renderedText;
+}
+
+bool MainWindow::lineOpenAfterEntry(const LogEntry &entry, bool hexMode,
+                                    const QString &decoderName,
+                                    const QString &decodedText,
+                                    bool lineOpen) const {
+    if (!entry.streaming || entry.type != "RX") return false;
+    if (entry.data.isEmpty()) return lineOpen;
+    if (hexMode) return true;
+    if (decoderName != "None") {
+        return decodedText.isEmpty() ? lineOpen : !decodedText.endsWith('\n');
+    }
+
+    const char lastByte = entry.data.back();
+    return lastByte != '\n' && lastByte != '\r';
+}
+
+qsizetype MainWindow::historyPageStart(qsizetype endIndex, int screenMultiplier) const {
+    endIndex = qBound<qsizetype>(0, endIndex, m_logEntries.size());
+    const int viewportHeight = qMax(100, m_terminalDisplay->viewport()->height());
+    const int viewportWidth = qMax(200, m_terminalDisplay->viewport()->width());
+    const int characterWidth = qMax(
+        1, m_terminalDisplay->fontMetrics().horizontalAdvance(QLatin1Char('0')));
+    const qsizetype visibleColumns = qMax<qsizetype>(20, viewportWidth / characterWidth);
+    const qsizetype visibleRows = qMax<qsizetype>(1, viewportHeight / 13);
+    const qsizetype targetRows = visibleRows * qMax(1, screenMultiplier);
+
+    const bool hexMode = m_hexCheck->isChecked();
+    const QString decoderName = m_decoderCombo->currentText();
+
+    qsizetype visualRows = 0;
+    qsizetype pendingLineChars = 0;
+    bool hasPendingLine = false;
+
+    const auto rowsForLength = [visibleColumns](qsizetype length) -> qsizetype {
+        return qMax<qsizetype>(1, (length + visibleColumns - 1) / visibleColumns);
+    };
+    const auto flushPendingLine = [&]() {
+        if (hasPendingLine) {
+            visualRows += rowsForLength(pendingLineChars);
+            pendingLineChars = 0;
+            hasPendingLine = false;
+        }
+    };
+    const auto currentTotalRows = [&]() -> qsizetype {
+        return visualRows + (hasPendingLine ? rowsForLength(pendingLineChars) : 0);
+    };
+    const auto countQStringLines = [&](const QString &text, bool streaming) {
+        if (streaming && text.isEmpty()) return;
+        const qsizetype n = text.size();
+        if (!streaming) {
+            flushPendingLine();
+            qsizetype segLen = 0;
+            bool hadContent = false;
+            for (qsizetype i = 0; i < n; ++i) {
+                if (text[i] == QLatin1Char('\n')) {
+                    visualRows += rowsForLength(segLen);
+                    segLen = 0;
+                    hadContent = true;
+                } else {
+                    ++segLen;
+                }
+            }
+            if (segLen > 0 || !hadContent) {
+                visualRows += rowsForLength(segLen);
+            }
+            return;
+        }
+
+        const qsizetype firstNewline = text.indexOf(QLatin1Char('\n'));
+        if (firstNewline == -1) {
+            pendingLineChars += n;
+            hasPendingLine = true;
+            return;
+        }
+
+        const qsizetype lastNewline = text.lastIndexOf(QLatin1Char('\n'));
+        if (lastNewline + 1 < n) {
+            pendingLineChars += n - (lastNewline + 1);
+            hasPendingLine = true;
+        }
+        flushPendingLine();
+
+        qsizetype segLen = 0;
+        for (qsizetype i = firstNewline + 1; i <= lastNewline; ++i) {
+            if (text[i] == QLatin1Char('\n')) {
+                visualRows += rowsForLength(segLen);
+                segLen = 0;
+            } else {
+                ++segLen;
+            }
+        }
+        pendingLineChars = firstNewline;
+        hasPendingLine = true;
+    };
+
+    qsizetype startIndex = endIndex;
+    while (startIndex > 0 && currentTotalRows() < targetRows) {
+        const LogEntry &entry = m_logEntries[--startIndex];
+        const bool streamingRx = entry.streaming && entry.type == "RX";
+
+        if (entry.type == "INFO") {
+            countQStringLines(QString::fromUtf8(entry.data), false);
+        } else if (hexMode) {
+            if (streamingRx) {
+                if (!entry.data.isEmpty()) {
+                    pendingLineChars += entry.data.size() * 3;
+                    hasPendingLine = true;
+                }
+            } else {
+                flushPendingLine();
+                const qsizetype hexChars = entry.data.isEmpty()
+                    ? 0
+                    : entry.data.size() * 3 - 1;
+                visualRows += rowsForLength(hexChars);
+            }
+        } else if (decoderName != "None") {
+            if (entry.decodedTextAvailable && entry.decodedDecoder == decoderName) {
+                countQStringLines(entry.decodedText, streamingRx);
+            } else if (!streamingRx) {
+                flushPendingLine();
+                visualRows += 1;
+            }
+        } else {
+            const QByteArray &bytes = entry.data;
+            const qsizetype n = bytes.size();
+            if (!streamingRx) {
+                flushPendingLine();
+                qsizetype segLen = 0;
+                bool hadBreak = false;
+                for (qsizetype i = 0; i < n; ++i) {
+                    const char ch = bytes[i];
+                    if (ch == '\r' || ch == '\n') {
+                        if (ch == '\r' && i + 1 < n && bytes[i + 1] == '\n') ++i;
+                        visualRows += rowsForLength(segLen);
+                        segLen = 0;
+                        hadBreak = true;
+                    } else if ((static_cast<unsigned char>(ch) & 0xC0) != 0x80) {
+                        ++segLen;
+                    }
+                }
+                if (segLen > 0 || !hadBreak) {
+                    visualRows += rowsForLength(segLen);
+                }
+            } else if (n > 0) {
+                qsizetype firstBreakEnd = -1;
+                qsizetype firstSegLen = 0;
+                qsizetype lastBreakEnd = -1;
+                qsizetype lastSegLen = 0;
+
+                for (qsizetype i = 0; i < n; ++i) {
+                    const char ch = bytes[i];
+                    if (ch == '\r' || ch == '\n') {
+                        const qsizetype breakEnd = (ch == '\r' && i + 1 < n && bytes[i + 1] == '\n')
+                            ? i + 2
+                            : i + 1;
+                        if (firstBreakEnd == -1) firstBreakEnd = breakEnd;
+                        lastBreakEnd = breakEnd;
+                        lastSegLen = 0;
+                        i = breakEnd - 1;
+                    } else if ((static_cast<unsigned char>(ch) & 0xC0) != 0x80) {
+                        if (firstBreakEnd == -1) ++firstSegLen;
+                        ++lastSegLen;
+                    }
+                }
+
+                if (firstBreakEnd == -1) {
+                    pendingLineChars += firstSegLen;
+                    hasPendingLine = true;
+                } else {
+                    if (lastBreakEnd < n) {
+                        pendingLineChars += lastSegLen;
+                        hasPendingLine = true;
+                    }
+                    flushPendingLine();
+
+                    qsizetype segLen = 0;
+                    for (qsizetype i = firstBreakEnd; i < lastBreakEnd; ++i) {
+                        const char ch = bytes[i];
+                        if (ch == '\r' || ch == '\n') {
+                            if (ch == '\r' && i + 1 < lastBreakEnd && bytes[i + 1] == '\n') ++i;
+                            visualRows += rowsForLength(segLen);
+                            segLen = 0;
+                        } else if ((static_cast<unsigned char>(ch) & 0xC0) != 0x80) {
+                            ++segLen;
+                        }
+                    }
+                    pendingLineChars = firstSegLen;
+                    hasPendingLine = true;
+                }
+            }
+        }
+    }
+
+    return startIndex;
+}
+
+void MainWindow::loadRecentHistoryPage(qsizetype endIndex) {
+    endIndex = qBound<qsizetype>(0, endIndex, m_logEntries.size());
+    const qsizetype startIndex = historyPageStart(endIndex);
+    const bool hexMode = m_hexCheck->isChecked();
+    const QString decoderName = m_decoderCombo->currentText();
+
+    if (!hexMode && decoderName != "None") {
+        for (qsizetype historyIndex = startIndex; historyIndex < endIndex; ++historyIndex) {
+            const LogEntry &entry = m_logEntries[historyIndex];
+            if (entry.type != "INFO"
+                && (!entry.decodedTextAvailable || entry.decodedDecoder != decoderName)) {
+                qCritical() << "Missing cached decoder output for history entry"
+                            << historyIndex << "and plugin" << decoderName;
+                return;
+            }
+        }
+    }
+
+    m_loadingHistoryPage = true;
+    m_terminalDisplay->clear();
+    m_displayStartIndex = startIndex;
+    m_displayEndIndex = endIndex;
+
+    bool lineOpen = startIndex > 0
+        ? m_logEntries[startIndex - 1].lineOpenAfter
+        : false;
+
+    QTextCursor cursor(m_terminalDisplay->document());
+    cursor.beginEditBlock();
+    cursor.movePosition(QTextCursor::End);
+    for (qsizetype historyIndex = startIndex; historyIndex < endIndex; ++historyIndex) {
+        const LogEntry &entry = m_logEntries[historyIndex];
+        const QString decodedText = entry.decodedTextAvailable
+                && entry.decodedDecoder == decoderName
+            ? entry.decodedText
+            : QString();
+        const QString text = formatEntryText(entry, hexMode, decoderName, decodedText, lineOpen);
+        insertHistoryText(cursor, text, entry.type);
+        m_logEntries[historyIndex].lineOpenAfter = lineOpen;
+    }
+    cursor.endEditBlock();
+    layoutInsertedBlocks(0, cursor.position());
+
+    m_terminalLineOpen = lineOpen;
+    m_lastProcessedHistoryEnd = qMax(m_lastProcessedHistoryEnd, endIndex);
+    m_loadingHistoryPage = false;
+
+    ensureScrollableHistoryIfNeeded();
+
+    m_loadingHistoryPage = true;
+    m_terminalDisplay->verticalScrollBar()->setValue(
+        m_terminalDisplay->verticalScrollBar()->maximum());
+    m_loadingHistoryPage = false;
+}
+
+void MainWindow::ensureScrollableHistoryIfNeeded() {
+    if (m_rebuilding || m_loadingHistoryPage) return;
+    QScrollBar *scrollBar = m_terminalDisplay->verticalScrollBar();
+    while (m_displayStartIndex > 0 && scrollBar->maximum() <= scrollBar->minimum()) {
+        const qsizetype beforeStart = m_displayStartIndex;
+        loadOlderHistoryPage();
+        if (m_displayStartIndex >= beforeStart) break;
+    }
+}
+
+void MainWindow::layoutInsertedBlocks(int startPosition, int endPosition) {
+    QAbstractTextDocumentLayout *layout = m_terminalDisplay->document()->documentLayout();
+    if (!layout) return;
+
+    QTextBlock block = m_terminalDisplay->document()->findBlock(startPosition);
+    while (block.isValid() && block.position() <= endPosition) {
+        layout->blockBoundingRect(block);
+        block = block.next();
+    }
+}
+
+void MainWindow::loadOlderHistoryPage() {
+    if (m_displayStartIndex <= 0 || m_rebuilding || m_loadingHistoryPage) return;
+
+    const qsizetype previousStart = m_displayStartIndex;
+    const qsizetype pageStart = historyPageStart(previousStart);
+    if (pageStart >= previousStart) return;
+
+    const bool hexMode = m_hexCheck->isChecked();
+    const QString decoderName = m_decoderCombo->currentText();
+    if (!hexMode && decoderName != "None") {
+        for (qsizetype i = pageStart; i < previousStart; ++i) {
+            const LogEntry &entry = m_logEntries[i];
+            if (entry.type != "INFO"
+                && (!entry.decodedTextAvailable || entry.decodedDecoder != decoderName)) {
+                qCritical() << "Missing cached decoder output for history entry"
+                            << i << "and plugin" << decoderName;
+                statusBar()->showMessage(
+                    "Older history is not decoded yet; wait for decoding to finish.",
+                    5000);
+                return;
+            }
+        }
+    }
+
+    QScrollBar *scrollBar = m_terminalDisplay->verticalScrollBar();
+    const int oldScrollValue = scrollBar->value();
+    const int oldScrollMaximum = scrollBar->maximum();
+    QTextCursor cursor(m_terminalDisplay->document());
+    cursor.beginEditBlock();
+    cursor.movePosition(QTextCursor::Start);
+    bool lineOpen = pageStart > 0
+        ? m_logEntries[pageStart - 1].lineOpenAfter
+        : false;
+
+    m_loadingHistoryPage = true;
+    for (qsizetype i = pageStart; i < previousStart; ++i) {
+        const LogEntry &entry = m_logEntries[i];
+        const QString decodedText = entry.decodedTextAvailable
+                && entry.decodedDecoder == decoderName
+            ? entry.decodedText
+            : QString();
+        const QString text = formatEntryText(entry, hexMode, decoderName, decodedText, lineOpen);
+        insertHistoryText(cursor, text, entry.type);
+        m_logEntries[i].lineOpenAfter = lineOpen;
+    }
+    cursor.endEditBlock();
+    layoutInsertedBlocks(0, cursor.position());
+
+    m_displayStartIndex = pageStart;
+    const int addedScrollRange = qMax(0, scrollBar->maximum() - oldScrollMaximum);
+    scrollBar->setValue(qMin(oldScrollValue + addedScrollRange, scrollBar->maximum()));
+    m_loadingHistoryPage = false;
+}
+
+void MainWindow::insertHistoryText(QTextCursor &cursor, const QString &text,
+                                   const QString &entryType) {
+    if (text.isEmpty()) return;
+
+    const QColor textColor = entryType == "TX"
         ? QColor(Qt::darkGreen)
         : m_terminalDisplay->palette().color(QPalette::Text);
     QTextCharFormat terminalFormat;
@@ -552,56 +1033,42 @@ void MainWindow::renderEntry(const PendingRenderEntry &pending) {
     blockFormat.setTopMargin(0);
     blockFormat.setBottomMargin(0);
 
-    QTextCursor termCursor(m_terminalDisplay->document());
-    termCursor.movePosition(QTextCursor::End);
-
-    // Smart auto-scroll check
-    QScrollBar *vBar = m_terminalDisplay->verticalScrollBar();
-    bool atBottom = vBar->value() >= (vBar->maximum() - 10);
-
-    QStringList lines = dataText.split('\n');
-    if (endsWithNewline) lines.removeLast();
-    if (lines.isEmpty()) lines.append("");
-
-    for (int i = 0; i < lines.size(); ++i) {
-        QString line = lines[i];
-        const bool continuesLine = streamingRx && i == 0 && m_terminalLineOpen;
-
-        // 1. Terminal Panel Insertion
-        if (!continuesLine) {
-            if (!termCursor.atBlockStart()) {
-                termCursor.insertBlock(blockFormat);
-                m_fullRenderedLog.append('\n');
-            } else {
-                termCursor.setBlockFormat(blockFormat);
-            }
+    const int startPosition = cursor.position();
+    cursor.insertText(text, terminalFormat);
+    const int endPosition = cursor.position();
+    QTextBlock block = cursor.document()->findBlock(startPosition);
+    while (block.isValid() && block.position() <= endPosition) {
+        if (block.blockFormat() != blockFormat) {
+            QTextCursor blockCursor(block);
+            blockCursor.setBlockFormat(blockFormat);
         }
-
-        termCursor.insertText(line, terminalFormat);
-        m_fullRenderedLog.append(line);
-
-        const bool lineBreakAfter = i + 1 < lines.size() || endsWithNewline;
-        if (lineBreakAfter) {
-            termCursor.insertBlock(blockFormat);
-            m_fullRenderedLog.append('\n');
-        }
-        m_terminalLineOpen = !lineBreakAfter;
+        block = block.next();
     }
-
-    if (pending.scroll && atBottom) {
-        m_terminalDisplay->ensureCursorVisible();
-        vBar->setValue(vBar->maximum());
-    }
+    cursor.setPosition(endPosition);
 }
 
 void MainWindow::rebuildTerminal() {
     const QString currentDecoder = m_decoderCombo->currentText();
+    const bool hexMode = m_hexCheck->isChecked();
+    const bool decodeHistory = currentDecoder != "None" && !hexMode;
+
     ++m_decoderGeneration;
     m_decoderRequestInFlight = false;
     m_inFlightDecodeId = 0;
     m_pendingRenderEntries.clear();
+    m_rebuildTimer->stop();
+    m_rebuildIndex = 0;
+    m_rebuildEntryCount = m_logEntries.size();
+    m_liveEntriesDuringRebuild.clear();
 
-    if (currentDecoder != "None") {
+    if (decodeHistory) {
+        for (LogEntry &entry : m_logEntries) {
+            entry.decodedText.clear();
+            entry.decodedDecoder.clear();
+            entry.decodedTextAvailable = false;
+            entry.lineOpenAfter = false;
+        }
+
         const bool queued = QMetaObject::invokeMethod(
             m_decoderWorker,
             [currentDecoder]() {
@@ -609,19 +1076,29 @@ void MainWindow::rebuildTerminal() {
             },
             Qt::QueuedConnection);
         if (!queued) qCritical() << "Failed to queue decoder stream reset for" << currentDecoder;
+
+        m_rebuildLineOpen = false;
+        m_lastProcessedHistoryEnd = 0;
+        m_rebuilding = true;
+        m_rebuildSubmissionComplete = false;
+        m_rebuildTimer->start(1);
+        return;
     }
 
-    m_rebuildTimer->stop();
-    m_terminalLineOpen = false;
-    m_rebuilding = true;
+    m_rebuilding = false;
     m_rebuildSubmissionComplete = false;
-    m_rebuildIndex = 0;
-    m_rebuildEntryCount = m_logEntries.size();
-    m_liveEntriesDuringRebuild.clear();
-    m_fullRenderedLog.clear();
-    m_terminalDisplay->setUpdatesEnabled(false);
-    m_terminalDisplay->clear();
-    m_rebuildTimer->start(1);
+    m_decoderCache.clear();
+
+    bool lineOpen = false;
+    for (LogEntry &entry : m_logEntries) {
+        entry.decodedText.clear();
+        entry.decodedDecoder.clear();
+        entry.decodedTextAvailable = false;
+        lineOpen = lineOpenAfterEntry(entry, hexMode, currentDecoder, QString(), lineOpen);
+        entry.lineOpenAfter = lineOpen;
+    }
+    m_lastProcessedHistoryEnd = m_logEntries.size();
+    loadRecentHistoryPage(m_logEntries.size());
 }
 
 void MainWindow::rebuildTerminalChunk() {
@@ -630,7 +1107,7 @@ void MainWindow::rebuildTerminalChunk() {
 
     while (m_rebuildIndex < m_rebuildEntryCount
            && entriesRendered < entriesPerChunk) {
-        enqueueRenderEntry(m_logEntries[m_rebuildIndex], false);
+        enqueueRenderEntry(m_logEntries[m_rebuildIndex], m_rebuildIndex, false);
         ++m_rebuildIndex;
         ++entriesRendered;
     }
@@ -647,6 +1124,9 @@ void MainWindow::rebuildTerminalChunk() {
 void MainWindow::clearTerminal() {
     m_logEntries.clear();
     m_decoderCache.clear();
+    m_displayStartIndex = 0;
+    m_displayEndIndex = 0;
+    m_lastProcessedHistoryEnd = 0;
     rebuildTerminal();
 }
 
@@ -684,6 +1164,23 @@ void MainWindow::exportLogs() {
         return;
     }
 
+    const bool hexMode = m_hexCheck->isChecked();
+    const QString decoderName = m_decoderCombo->currentText();
+    if (!hexMode && decoderName != "None") {
+        for (qsizetype i = 0; i < m_logEntries.size(); ++i) {
+            const LogEntry &entry = m_logEntries[i];
+            if (entry.type != "INFO"
+                && (!entry.decodedTextAvailable || entry.decodedDecoder != decoderName)) {
+                qCritical() << "Missing cached decoder output for history entry"
+                            << i << "and plugin" << decoderName;
+                statusBar()->showMessage(
+                    "Decoder output is not ready for the complete history.",
+                    5000);
+                return;
+            }
+        }
+    }
+
     QSaveFile file(path);
     if (!file.open(QIODevice::WriteOnly | QIODevice::Text)) {
         QMessageBox::warning(this, "Export Error", file.errorString());
@@ -692,7 +1189,15 @@ void MainWindow::exportLogs() {
 
     QTextStream out(&file);
     out.setEncoding(QStringConverter::Utf8);
-    out << m_fullRenderedLog;
+    bool lineOpen = false;
+    for (const LogEntry &entry : m_logEntries) {
+        const QString decodedText = entry.decodedTextAvailable
+                && entry.decodedDecoder == decoderName
+            ? entry.decodedText
+            : QString();
+        out << formatEntryText(entry, hexMode, decoderName, decodedText, lineOpen);
+        if (out.status() != QTextStream::Ok) break;
+    }
     out.flush();
     if (out.status() != QTextStream::Ok) {
         const QString error = file.errorString();

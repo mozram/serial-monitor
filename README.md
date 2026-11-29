@@ -7,7 +7,7 @@ A high-performance C++ implementation of the Serial Terminal with Python plugin 
 - **High-Performance**: Non-blocking multi-threaded serial capture.
 - **Precision Alignment**: Fixed 13px line-height for consistent terminal rendering.
 - **Python Plugins**: Extend the terminal with custom Python decoders for real-time data analysis.
-- **Dynamic Rendering**: Instant re-rendering of entire history when toggling Hex/Text or changing decoders.
+- **Dynamic Rendering**: Chunked re-rendering of session history when toggling Hex/Text or changing decoders.
 - **Cross-Platform**: Support for Linux, macOS, and Windows.
 - **Smart Auto-scroll**: Intelligently pauses scrolling when inspecting historical data.
 
@@ -36,6 +36,15 @@ cmake -DCMAKE_BUILD_TYPE=Release ..
 cmake --build . --config Release
 ```
 
+### Command-line Port
+Connect directly to a device path without adding it to the detected-port list:
+
+```bash
+./build/serial-terminal-qt --port /dev/ttyUSB0
+```
+
+The baud rate defaults to the value selected in the UI (115200 by default). Run `./build/serial-terminal-qt --help` to see the available options.
+
 ## Python Plugin System
 
 Place `.py` scripts in the `plugins/` directory (located in the same folder as the executable).
@@ -54,4 +63,19 @@ def decode_serial(raw_bytes: bytes) -> str:
 Select your plugin from the **"Decoder"** dropdown in the UI to apply it to live and historical data.
 
 ## Exporting Logs
-The terminal shows the most recent 5,000 text blocks, while the full raw session history is retained in memory until you clear it or close the application. Use **"Export to File"** to export the complete history in the currently selected decoder or Hex mode. If decoding is still catching up, wait for it to finish before exporting. Memory usage grows with the length of the session.
+The terminal initially renders about three screenfuls of output; scroll to the top to load older pages. Loaded pages accumulate as you browse. While you are scrolled back, new serial data remains in history but is not appended to the viewed page; scroll to the bottom to catch up. The full raw session remains in memory until you clear it or close the application. **"Export to File"** writes the complete history in the currently selected decoder or Hex mode. If decoding is still catching up, wait for it to finish before exporting. Memory usage grows with the session, especially when a plugin is selected because decoded results are cached for paging.
+
+## Virtual UART Stress Test (Linux/macOS)
+Run the pseudo-terminal sender in one terminal:
+
+```bash
+python3 tools/virtual_uart_stress.py --bytes-per-second 11520 --duration 60
+```
+
+In another terminal, pass the printed device path (for example, `/dev/pts/3`) directly to the app:
+
+```bash
+./build/serial-terminal-qt --port /dev/pts/3
+```
+
+The detected-port list remains unchanged. The default rate emulates 115200 baud with 8-N-1 framing; `--bytes-per-second 0` sends as fast as the receiver allows. Records are newline-terminated and include sequence numbers, so they work with the example streaming decoder. Use `--record-size` to change the record length, or omit `--duration` to run until Ctrl-C.
