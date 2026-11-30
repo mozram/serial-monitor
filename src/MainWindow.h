@@ -79,6 +79,8 @@ private:
     void applyTheme();
     void updateConnectionButtonStyle();
     void updateSpyModeUi();
+    void loadSendHistory();
+    void saveSendHistory();
     bool createSpyPty(QString &error);
     void requestSpyTtyAlias(const QString &ptyPath);
     void requestSpyTtyAliasRemoval(const QString &ptyPath);

@@ -1,6 +1,8 @@
 #include "MainWindow.h"
 #include <QVBoxLayout>
 #include <QHBoxLayout>
+#include <QDir>
+#include <QFileInfo>
 #include <QLabel>
 #include <QGroupBox>
 #include <QSerialPortInfo>
@@ -52,6 +54,11 @@ struct StyledTextRun {
     bool dim = false;
     bool bold = false;
 };
+
+QString sendHistoryFilePath() {
+    return QDir(QStandardPaths::writableLocation(QStandardPaths::GenericCacheLocation))
+        .filePath("serial-monitor/history");
+}
 
 QVector<StyledTextRun> parseAnsiSgr(const QString &text) {
     QVector<StyledTextRun> runs;
@@ -361,23 +368,13 @@ void MainWindow::initUi() {
     QHBoxLayout *sendInputLayout = new QHBoxLayout();
     m_sendInput = new QComboBox(this);
     m_sendInput->setEditable(true);
+    m_sendInput->setObjectName("sendInputCombo");
     m_sendInput->setInsertPolicy(QComboBox::NoInsert);
     m_sendInput->lineEdit()->setPlaceholderText("Enter text to send... (or hex: FF AA 00 for hex mode)");
     m_sendInput->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     m_sendInput->setToolTip("Enter data to send. Enter FF AA 00 in Hex mode.");
 
-    // Load history
-    QFile historyFile("history.txt");
-    if (historyFile.open(QIODevice::ReadOnly | QIODevice::Text)) {
-        QTextStream in(&historyFile);
-        while (!in.atEnd()) {
-            QString line = in.readLine();
-            if (!line.isEmpty()) {
-                m_sendInput->addItem(line);
-            }
-        }
-        historyFile.close();
-    }
+    loadSendHistory();
     m_sendInput->setCurrentText(""); // Clear current text
 
     m_sendBtn = new QPushButton("Send", this);
@@ -628,6 +625,64 @@ void MainWindow::updateSpyModeUi() {
     m_sendTextRadio->setEnabled(!spyMode);
     m_sendHexRadio->setEnabled(!spyMode);
     m_newlineCheck->setEnabled(!spyMode);
+}
+
+void MainWindow::loadSendHistory() {
+    const QString filePath = sendHistoryFilePath();
+    if (!QFile::exists(filePath)) return;
+
+    QFile historyFile(filePath);
+    if (!historyFile.open(QIODevice::ReadOnly | QIODevice::Text)) {
+        qWarning() << "Failed to load send history:" << historyFile.errorString();
+        statusBar()->showMessage("Could not load send history.", 5000);
+        return;
+    }
+
+    QTextStream in(&historyFile);
+    while (!in.atEnd()) {
+        const QString line = in.readLine();
+        if (!line.isEmpty()) m_sendInput->addItem(line);
+    }
+    if (in.status() != QTextStream::Ok) {
+        qWarning() << "Failed to read send history:" << historyFile.errorString();
+        statusBar()->showMessage("Could not read send history.", 5000);
+    }
+
+    while (m_sendInput->count() > 50) {
+        m_sendInput->removeItem(m_sendInput->count() - 1);
+    }
+}
+
+void MainWindow::saveSendHistory() {
+    const QString filePath = sendHistoryFilePath();
+    if (!QDir().mkpath(QFileInfo(filePath).path())) {
+        qWarning() << "Failed to create send history directory:" << QFileInfo(filePath).path();
+        statusBar()->showMessage("Could not create the send history directory.", 5000);
+        return;
+    }
+
+    QSaveFile historyFile(filePath);
+    if (!historyFile.open(QIODevice::WriteOnly | QIODevice::Text)) {
+        qWarning() << "Failed to save send history:" << historyFile.errorString();
+        statusBar()->showMessage("Could not save send history.", 5000);
+        return;
+    }
+
+    QTextStream out(&historyFile);
+    for (int i = 0; i < m_sendInput->count(); ++i) {
+        out << m_sendInput->itemText(i) << '\n';
+    }
+    out.flush();
+    if (out.status() != QTextStream::Ok) {
+        qWarning() << "Failed to write send history:" << historyFile.errorString();
+        historyFile.cancelWriting();
+        statusBar()->showMessage("Could not write send history.", 5000);
+        return;
+    }
+    if (!historyFile.commit()) {
+        qWarning() << "Failed to commit send history:" << historyFile.errorString();
+        statusBar()->showMessage("Could not save send history.", 5000);
+    }
 }
 
 bool MainWindow::createSpyPty(QString &error) {
@@ -989,14 +1044,7 @@ void MainWindow::sendData() {
         m_sendInput->removeItem(m_sendInput->count() - 1);
     }
 
-    QFile historyFile("history.txt");
-    if (historyFile.open(QIODevice::WriteOnly | QIODevice::Text | QIODevice::Truncate)) {
-        QTextStream out(&historyFile);
-        for (int i = 0; i < m_sendInput->count(); ++i) {
-            out << m_sendInput->itemText(i) << "\n";
-        }
-        historyFile.close();
-    }
+    saveSendHistory();
 }
 
 void MainWindow::logEvent(const QString &type, const QByteArray &data, bool streaming) {

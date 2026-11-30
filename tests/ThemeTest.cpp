@@ -4,9 +4,11 @@
 #include <QLineEdit>
 #include <QScrollBar>
 #include <QSettings>
+#include <QStandardPaths>
 #include <QTemporaryDir>
 #include <QTest>
 #include <QTextBlock>
+#include <QFile>
 #include <cmath>
 #ifdef Q_OS_LINUX
 #include <fcntl.h>
@@ -71,6 +73,7 @@ private slots:
         QVERIFY(m_settingsDir.isValid());
         QSettings::setDefaultFormat(QSettings::IniFormat);
         QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, m_settingsDir.path());
+        QStandardPaths::setTestModeEnabled(true);
         m_originalDirectory = QDir::currentPath();
         QVERIFY(QDir::setCurrent(m_settingsDir.path()));
         QApplication::setStyle("Fusion");
@@ -154,6 +157,32 @@ private slots:
         QCoreApplication::processEvents();
         QVERIFY(terminal->toPlainText().contains("6E 65 77"));
         verifyTextColours(terminal, true);
+    }
+
+    void sendHistoryPersistsInCache() {
+        const QString historyPath = QDir(
+            QStandardPaths::writableLocation(QStandardPaths::GenericCacheLocation))
+            .filePath("serial-monitor/history");
+        QFile::remove(historyPath);
+
+        {
+            MainWindow window;
+            auto *sendInput = window.findChild<QComboBox *>("sendInputCombo");
+            QVERIFY(sendInput);
+            sendInput->setCurrentText("cached-send-marker");
+            QVERIFY(QMetaObject::invokeMethod(&window, "sendData"));
+            QCOMPARE(sendInput->itemText(0), QString("cached-send-marker"));
+        }
+
+        QFile historyFile(historyPath);
+        QVERIFY(historyFile.open(QIODevice::ReadOnly | QIODevice::Text));
+        QCOMPARE(QString::fromUtf8(historyFile.readAll()), QString("cached-send-marker\n"));
+        historyFile.close();
+
+        MainWindow restored;
+        auto *sendInput = restored.findChild<QComboBox *>("sendInputCombo");
+        QVERIFY(sendInput);
+        QCOMPARE(sendInput->itemText(0), QString("cached-send-marker"));
     }
 
     void ansiColorsRenderAsThemeAwareTextRuns() {
