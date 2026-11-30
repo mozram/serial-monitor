@@ -97,6 +97,10 @@ private:
     void updateConnectionButtonStyle();
     void updateSpyModeUi();
     void updateConnectionProfileControls();
+    void setSearchBarVisible(bool visible);
+    void updateSearchResults(bool selectFirst);
+    void navigateSearchResults(int direction);
+    void updateSearchHighlights(bool revealCurrent);
     QString selectedPort() const;
     void loadSendHistory();
     void saveSendHistory();
@@ -147,6 +151,7 @@ private:
     QComboBox *m_portCombo, *m_baudCombo, *m_dataBitsCombo, *m_stopBitsCombo, *m_parityCombo;
     QPushButton *m_connectBtn, *m_sendBtn;
     QPushButton *m_saveProfileBtn, *m_deleteProfileBtn;
+    QPushButton *m_searchToggleBtn;
     QPlainTextEdit *m_terminalDisplay;
     QCheckBox *m_hexCheck;
     QCheckBox *m_hysteresisEnabledCheck;
@@ -158,6 +163,10 @@ private:
     QComboBox *m_connectionProfileCombo;
     QComboBox *m_themeCombo;
     QToolButton *m_sendPresetsBtn;
+    QWidget *m_searchBar;
+    QLineEdit *m_searchInput;
+    QCheckBox *m_searchCaseSensitiveCheck, *m_searchExactMatchCheck;
+    QLabel *m_searchStatus;
     QCheckBox *m_spyModeCheck;
     QLabel *m_spyPortLabel;
     QLineEdit *m_spyPortDisplay;
@@ -177,10 +186,12 @@ private:
     QTimer *m_receiveTimer;
     QTimer *m_liveRenderTimer;
     QTimer *m_rebuildTimer;
+    QTimer *m_searchRefreshTimer = nullptr;
     QList<qsizetype> m_liveEntriesDuringRebuild;
     QHash<QString, QHash<QByteArray, QString>> m_decoderCache;
     QList<SendPreset> m_sendPresets;
     QList<ConnectionProfile> m_connectionProfiles;
+    QList<QTextCursor> m_searchMatches;
     qsizetype m_displayStartIndex = 0;
     qsizetype m_displayEndIndex = 0;
     qsizetype m_lastProcessedHistoryEnd = 0;
@@ -202,6 +213,7 @@ private:
     bool m_spyAliasActive = false;
     int m_spyPtyMaster = -1;
     int m_spyPtySlave = -1;
+    int m_currentSearchMatch = -1;
     QString m_spyPtyPath;
     QByteArray m_spyPtyOutput;
     qsizetype m_spyPtyOutputOffset = 0;

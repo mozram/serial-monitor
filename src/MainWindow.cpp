@@ -21,6 +21,7 @@
 #include <QTextBlock>
 #include <QTextCharFormat>
 #include <QTextCursor>
+#include <QTextEdit>
 #include <QTextOption>
 #include <QBrush>
 #include <QColor>
@@ -348,6 +349,11 @@ void MainWindow::initUi() {
     m_decoderCombo->setToolTip(
         "Select None or a Python decoder plugin from the plugins folder.");
     optLayout->addWidget(m_decoderCombo);
+    m_searchToggleBtn = new QPushButton("Search", this);
+    m_searchToggleBtn->setObjectName("searchToggleButton");
+    m_searchToggleBtn->setCheckable(true);
+    m_searchToggleBtn->setToolTip("Show or hide search for the current terminal view.");
+    optLayout->addWidget(m_searchToggleBtn);
     optLayout->addStretch();
     QLabel *themeLabel = new QLabel("Theme:", this);
     m_themeCombo = new QComboBox(this);
@@ -359,6 +365,57 @@ void MainWindow::initUi() {
     optLayout->addWidget(themeLabel);
     optLayout->addWidget(m_themeCombo);
     mainLayout->addLayout(optLayout);
+
+    m_searchBar = new QWidget(this);
+    m_searchBar->setObjectName("terminalSearchBar");
+    QHBoxLayout *searchLayout = new QHBoxLayout(m_searchBar);
+    searchLayout->setContentsMargins(0, 0, 0, 0);
+    m_searchInput = new QLineEdit(m_searchBar);
+    m_searchInput->setObjectName("terminalSearchInput");
+    m_searchInput->setPlaceholderText("Find in current output...");
+    m_searchCaseSensitiveCheck = new QCheckBox("Match case", m_searchBar);
+    m_searchCaseSensitiveCheck->setObjectName("searchCaseSensitive");
+    m_searchCaseSensitiveCheck->setToolTip("Make the search case-sensitive.");
+    m_searchExactMatchCheck = new QCheckBox("Exact match", m_searchBar);
+    m_searchExactMatchCheck->setObjectName("searchExactMatch");
+    m_searchExactMatchCheck->setToolTip("Match whole words instead of partial words.");
+    m_searchStatus = new QLabel(m_searchBar);
+    m_searchStatus->setObjectName("searchStatus");
+    QPushButton *previousSearchBtn = new QPushButton("Previous", m_searchBar);
+    previousSearchBtn->setObjectName("searchPreviousButton");
+    QPushButton *nextSearchBtn = new QPushButton("Next", m_searchBar);
+    nextSearchBtn->setObjectName("searchNextButton");
+    QPushButton *closeSearchBtn = new QPushButton("Close", m_searchBar);
+    closeSearchBtn->setObjectName("searchCloseButton");
+    searchLayout->addWidget(m_searchInput, 1);
+    searchLayout->addWidget(m_searchCaseSensitiveCheck);
+    searchLayout->addWidget(m_searchExactMatchCheck);
+    searchLayout->addWidget(m_searchStatus);
+    searchLayout->addWidget(previousSearchBtn);
+    searchLayout->addWidget(nextSearchBtn);
+    searchLayout->addWidget(closeSearchBtn);
+    m_searchBar->hide();
+    mainLayout->addWidget(m_searchBar);
+
+    connect(m_searchToggleBtn, &QPushButton::toggled,
+            this, &MainWindow::setSearchBarVisible);
+    connect(m_searchInput, &QLineEdit::textChanged, this, [this](const QString &) {
+        updateSearchResults(true);
+    });
+    connect(m_searchCaseSensitiveCheck, &QCheckBox::toggled,
+            this, [this](bool) { updateSearchResults(true); });
+    connect(m_searchExactMatchCheck, &QCheckBox::toggled,
+            this, [this](bool) { updateSearchResults(true); });
+    connect(m_searchInput, &QLineEdit::returnPressed,
+            this, [this]() { navigateSearchResults(1); });
+    connect(previousSearchBtn, &QPushButton::clicked,
+            this, [this]() { navigateSearchResults(-1); });
+    connect(nextSearchBtn, &QPushButton::clicked,
+            this, [this]() { navigateSearchResults(1); });
+    connect(closeSearchBtn, &QPushButton::clicked, this, [this]() {
+        m_searchToggleBtn->setChecked(false);
+        m_terminalDisplay->setFocus();
+    });
     
     connect(m_decoderCombo, QOverload<int>::of(&QComboBox::activated), this, [this](int) {
         m_decoderCombo->hidePopup();
@@ -398,6 +455,17 @@ void MainWindow::initUi() {
                     loadRecentHistoryPage(m_lastProcessedHistoryEnd);
                 }
             });
+
+    m_searchRefreshTimer = new QTimer(this);
+    m_searchRefreshTimer->setSingleShot(true);
+    m_searchRefreshTimer->setInterval(150);
+    connect(m_searchRefreshTimer, &QTimer::timeout,
+            this, [this]() { updateSearchResults(false); });
+    connect(m_terminalDisplay, &QPlainTextEdit::textChanged, this, [this]() {
+        if (!m_searchBar->isHidden() && !m_searchInput->text().isEmpty()) {
+            m_searchRefreshTimer->start();
+        }
+    });
 
     mainLayout->addWidget(m_terminalDisplay);
 
@@ -608,6 +676,7 @@ void MainWindow::applyTheme() {
     editCursor.endEditBlock();
     m_terminalDisplay->verticalScrollBar()->setValue(scrollPosition);
     m_loadingHistoryPage = loadingHistory;
+    if (m_currentSearchMatch >= 0) updateSearchHighlights(false);
 }
 
 void MainWindow::refreshPorts() {
@@ -1203,6 +1272,102 @@ void MainWindow::updateConnectionProfileControls() {
     m_connectionProfileCombo->setEnabled(enabled);
     m_saveProfileBtn->setEnabled(enabled);
     m_deleteProfileBtn->setEnabled(enabled && m_connectionProfileCombo->currentIndex() > 0);
+}
+
+void MainWindow::setSearchBarVisible(bool visible) {
+    m_searchBar->setVisible(visible);
+    if (visible) {
+        m_searchInput->setFocus();
+        m_searchInput->selectAll();
+        updateSearchResults(true);
+        return;
+    }
+
+    m_searchRefreshTimer->stop();
+    m_searchMatches.clear();
+    m_currentSearchMatch = -1;
+    m_searchStatus->clear();
+    m_terminalDisplay->setExtraSelections({});
+}
+
+void MainWindow::updateSearchResults(bool selectFirst) {
+    m_searchMatches.clear();
+    const QString query = m_searchInput->text();
+    if (query.isEmpty()) {
+        m_currentSearchMatch = -1;
+        m_searchStatus->clear();
+        updateSearchHighlights(false);
+        return;
+    }
+
+    QTextDocument::FindFlags flags;
+    if (m_searchCaseSensitiveCheck->isChecked()) {
+        flags |= QTextDocument::FindCaseSensitively;
+    }
+    if (m_searchExactMatchCheck->isChecked()) {
+        flags |= QTextDocument::FindWholeWords;
+    }
+
+    QTextDocument *document = m_terminalDisplay->document();
+    QTextCursor cursor(document);
+    cursor.movePosition(QTextCursor::Start);
+    while (true) {
+        const QTextCursor match = document->find(query, cursor, flags);
+        if (match.isNull()) break;
+        m_searchMatches.append(match);
+        cursor.setPosition(match.selectionEnd());
+    }
+
+    if (m_searchMatches.isEmpty()) {
+        m_currentSearchMatch = -1;
+        m_searchStatus->setText("No matches");
+    } else {
+        if (selectFirst || m_currentSearchMatch < 0) {
+            m_currentSearchMatch = 0;
+        } else {
+            m_currentSearchMatch = qMin(m_currentSearchMatch, m_searchMatches.size() - 1);
+        }
+        m_searchStatus->setText(
+            QString("%1 / %2").arg(m_currentSearchMatch + 1).arg(m_searchMatches.size()));
+    }
+    updateSearchHighlights(selectFirst);
+}
+
+void MainWindow::navigateSearchResults(int direction) {
+    if (m_searchMatches.isEmpty()) {
+        updateSearchResults(true);
+        return;
+    }
+
+    m_currentSearchMatch = (m_currentSearchMatch + direction + m_searchMatches.size())
+        % m_searchMatches.size();
+    m_searchStatus->setText(
+        QString("%1 / %2").arg(m_currentSearchMatch + 1).arg(m_searchMatches.size()));
+    updateSearchHighlights(true);
+}
+
+void MainWindow::updateSearchHighlights(bool revealCurrent) {
+    QList<QTextEdit::ExtraSelection> selections;
+    const bool dark = m_themeCombo->currentData().toString() == "dark";
+    for (int i = 0; i < m_searchMatches.size(); ++i) {
+        QTextEdit::ExtraSelection selection;
+        selection.cursor = m_searchMatches[i];
+        QTextCharFormat format;
+        const bool current = i == m_currentSearchMatch;
+        format.setBackground(QColor(current
+            ? (dark ? "#947523" : "#ffd54f")
+            : (dark ? "#5b5129" : "#fff1a8")));
+        format.setForeground(QColor(dark ? "#f4f1e8" : "#252525"));
+        selection.format = format;
+        selections.append(selection);
+    }
+    m_terminalDisplay->setExtraSelections(selections);
+
+    if (revealCurrent && m_currentSearchMatch >= 0
+        && m_currentSearchMatch < m_searchMatches.size()) {
+        m_terminalDisplay->setTextCursor(m_searchMatches[m_currentSearchMatch]);
+        m_terminalDisplay->ensureCursorVisible();
+    }
 }
 
 bool MainWindow::createSpyPty(QString &error) {

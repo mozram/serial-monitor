@@ -11,6 +11,7 @@ A high-performance C++ implementation of the Serial Terminal with Python plugin 
 - **Dynamic Rendering**: Chunked re-rendering of session history when toggling Hex/Text or changing decoders.
 - **Cross-Platform**: Support for Linux, macOS, and Windows.
 - **Smart Auto-scroll**: Intelligently pauses scrolling when inspecting historical data.
+- **Terminal Search**: Find text in the currently displayed output, with case-insensitive search by default and optional case-sensitive or whole-word matching.
 - **Send History**: Reuse the last 50 unique send inputs from the send dropdown. On Linux, history is stored as plaintext in `~/.cache/serial-monitor/history`.
 - **Configurable Send Terminators**: Choose None, LF, CR, or CRLF for text sends; Hex sends remain unchanged.
 - **Named Send Presets**: Save payloads with their Text/Hex mode and line ending. Selecting a preset loads it into the send controls without transmitting.

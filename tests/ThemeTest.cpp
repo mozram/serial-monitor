@@ -2,6 +2,7 @@
 #include <QApplication>
 #include <QDir>
 #include <QLineEdit>
+#include <QLabel>
 #include <QMenu>
 #include <QScrollBar>
 #include <QSettings>
@@ -295,6 +296,51 @@ private slots:
         window.refreshPorts();
         QCOMPARE(port->currentText(), QString("COM42"));
         QCOMPARE(window.selectedPort(), QString("COM42"));
+    }
+
+    void currentViewSearchSupportsCaseAndWholeWordOptions() {
+        MainWindow window;
+        auto *terminal = window.m_terminalDisplay;
+        auto *toggleButton = window.findChild<QPushButton *>("searchToggleButton");
+        auto *searchBar = window.findChild<QWidget *>("terminalSearchBar");
+        auto *searchInput = window.findChild<QLineEdit *>("terminalSearchInput");
+        auto *caseSensitive = window.findChild<QCheckBox *>("searchCaseSensitive");
+        auto *exactMatch = window.findChild<QCheckBox *>("searchExactMatch");
+        auto *status = window.findChild<QLabel *>("searchStatus");
+        auto *nextButton = window.findChild<QPushButton *>("searchNextButton");
+        QVERIFY(toggleButton);
+        QVERIFY(searchBar);
+        QVERIFY(searchInput);
+        QVERIFY(caseSensitive);
+        QVERIFY(exactMatch);
+        QVERIFY(status);
+        QVERIFY(nextButton);
+        QVERIFY(searchBar->isHidden());
+        terminal->setPlainText("Device deviceX DEVICE\n");
+
+        toggleButton->click();
+        QVERIFY(!searchBar->isHidden());
+        searchInput->setText("device");
+        QCOMPARE(window.m_searchMatches.size(), 3);
+        QCOMPARE(status->text(), QString("1 / 3"));
+
+        nextButton->click();
+        QCOMPARE(status->text(), QString("2 / 3"));
+        QCOMPARE(terminal->textCursor().selectionStart(), 7);
+        QCOMPARE(terminal->textCursor().selectedText(), QString("device"));
+
+        exactMatch->setChecked(true);
+        QCOMPARE(window.m_searchMatches.size(), 2);
+        caseSensitive->setChecked(true);
+        QCOMPARE(window.m_searchMatches.size(), 0);
+        QCOMPARE(status->text(), QString("No matches"));
+        exactMatch->setChecked(false);
+        QCOMPARE(window.m_searchMatches.size(), 1);
+        QCOMPARE(terminal->textCursor().selectionStart(), 7);
+
+        toggleButton->click();
+        QVERIFY(searchBar->isHidden());
+        QVERIFY(window.m_searchMatches.isEmpty());
     }
 
     void ansiColorsRenderAsThemeAwareTextRuns() {
