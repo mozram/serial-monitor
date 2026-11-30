@@ -280,6 +280,23 @@ private slots:
         settings.sync();
     }
 
+    void portComboSupportsManualAndDetectedPorts() {
+        MainWindow window;
+        auto *port = window.findChild<QComboBox *>("portCombo");
+        QVERIFY(port);
+        QVERIFY(port->isEditable());
+
+        port->addItem("Detected test port - virtual", "TESTPORT");
+        port->setCurrentIndex(port->findData("TESTPORT"));
+        QCOMPARE(window.selectedPort(), QString("TESTPORT"));
+
+        port->setEditText("COM42");
+        QCOMPARE(window.selectedPort(), QString("COM42"));
+        window.refreshPorts();
+        QCOMPARE(port->currentText(), QString("COM42"));
+        QCOMPARE(window.selectedPort(), QString("COM42"));
+    }
+
     void ansiColorsRenderAsThemeAwareTextRuns() {
         MainWindow window;
         auto *theme = window.findChild<QComboBox *>("themeCombo");

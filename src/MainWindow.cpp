@@ -220,9 +220,16 @@ void MainWindow::initUi() {
 
     m_portCombo = new QComboBox(this);
     m_portCombo->setObjectName("portCombo");
-    m_portCombo->setToolTip("Select the serial port to connect to.");
+    m_portCombo->setEditable(true);
+    m_portCombo->setInsertPolicy(QComboBox::NoInsert);
+    m_portCombo->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    m_portCombo->setMinimumWidth(220);
+    m_portCombo->lineEdit()->setPlaceholderText("Select or enter a serial port...");
+    m_portCombo->setToolTip("Select a detected serial port or enter a device path manually.");
     connect(m_portCombo, QOverload<int>::of(&QComboBox::activated), this,
             [this](int) { m_commandLinePort.clear(); });
+    connect(m_portCombo->lineEdit(), &QLineEdit::textEdited, this,
+            [this](const QString &) { m_commandLinePort.clear(); });
     QPushButton *refreshBtn = new QPushButton("Refresh", this);
     refreshBtn->setToolTip("Refresh the list of available serial ports.");
     connect(refreshBtn, &QPushButton::clicked, this, &MainWindow::refreshPorts);
@@ -259,14 +266,13 @@ void MainWindow::initUi() {
     QLabel *portLabel = new QLabel("Port:", this);
     portLabel->setToolTip("Serial device used for communication.");
     connLayout->addWidget(portLabel);
-    connLayout->addWidget(m_portCombo);
+    connLayout->addWidget(m_portCombo, 1);
     connLayout->addWidget(refreshBtn);
     QLabel *baudLabel = new QLabel("Baud:", this);
     baudLabel->setToolTip("Number of data symbols transmitted per second.");
     connLayout->addWidget(baudLabel);
     connLayout->addWidget(m_baudCombo);
     connLayout->addWidget(m_spyModeCheck);
-    connLayout->addStretch();
     connLayout->addWidget(m_spyPortLabel);
     connLayout->addWidget(m_spyPortDisplay);
     connLayout->addWidget(m_connectBtn);
@@ -605,6 +611,8 @@ void MainWindow::applyTheme() {
 }
 
 void MainWindow::refreshPorts() {
+    const QString previousPort = m_commandLinePort.isEmpty()
+        ? selectedPort() : m_commandLinePort;
     m_portCombo->clear();
     for (const QSerialPortInfo &info : QSerialPortInfo::availablePorts()) {
         QString name = info.portName();
@@ -615,6 +623,24 @@ void MainWindow::refreshPorts() {
         if (!desc.isEmpty()) item += " - " + desc;
         m_portCombo->addItem(item, name);
     }
+
+    if (previousPort.isEmpty()) return;
+    int index = m_portCombo->findData(previousPort);
+    if (index >= 0) {
+        m_portCombo->setCurrentIndex(index);
+    } else {
+        m_portCombo->setEditText(previousPort);
+    }
+}
+
+QString MainWindow::selectedPort() const {
+    const QString text = m_portCombo->currentText().trimmed();
+    const int index = m_portCombo->findText(text, Qt::MatchExactly);
+    if (index >= 0) {
+        const QString portName = m_portCombo->itemData(index).toString();
+        if (!portName.isEmpty()) return portName;
+    }
+    return text;
 }
 
 void MainWindow::toggleConnection() {
@@ -622,7 +648,7 @@ void MainWindow::toggleConnection() {
         QMetaObject::invokeMethod(m_worker, "disconnectPort");
     } else {
         const QString port = m_commandLinePort.isEmpty()
-            ? m_portCombo->currentData().toString()
+            ? selectedPort()
             : m_commandLinePort;
         if (port.isEmpty()) {
             QMessageBox::warning(
@@ -1075,7 +1101,7 @@ void MainWindow::applyConnectionProfile(int index) {
 
 void MainWindow::saveCurrentConnectionProfile() {
     const QString port = m_commandLinePort.isEmpty()
-        ? m_portCombo->currentData().toString()
+        ? selectedPort()
         : m_commandLinePort;
     if (port.isEmpty()) {
         QMessageBox::warning(this, "Profile Error", "Select a port before saving a profile.");

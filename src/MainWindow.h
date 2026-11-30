@@ -97,6 +97,7 @@ private:
     void updateConnectionButtonStyle();
     void updateSpyModeUi();
     void updateConnectionProfileControls();
+    QString selectedPort() const;
     void loadSendHistory();
     void saveSendHistory();
     void loadSendPresets();
