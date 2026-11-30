@@ -1,12 +1,18 @@
 #include "MainWindow.h"
 #include <QApplication>
 #include <QDir>
+#include <QLineEdit>
 #include <QScrollBar>
 #include <QSettings>
 #include <QTemporaryDir>
 #include <QTest>
 #include <QTextBlock>
 #include <cmath>
+#ifdef Q_OS_LINUX
+#include <fcntl.h>
+#include <termios.h>
+#include <unistd.h>
+#endif
 
 class ThemeTest : public QObject {
     Q_OBJECT
@@ -198,6 +204,67 @@ private slots:
             }
         }
         QCOMPARE(terminal->toPlainText(), QString("red plain dim cyan\n"));
+    }
+
+    void spyPtyForwardsTrafficBothWays() {
+#ifdef Q_OS_LINUX
+        const int physicalMaster = ::posix_openpt(O_RDWR | O_NOCTTY | O_NONBLOCK);
+        QVERIFY(physicalMaster >= 0);
+        QVERIFY(::grantpt(physicalMaster) == 0);
+        QVERIFY(::unlockpt(physicalMaster) == 0);
+        char physicalPath[256];
+        QVERIFY(::ptsname_r(physicalMaster, physicalPath, sizeof(physicalPath)) == 0);
+
+        const int physicalSlave = ::open(physicalPath, O_RDWR | O_NOCTTY | O_NONBLOCK);
+        QVERIFY(physicalSlave >= 0);
+        termios settings{};
+        QVERIFY(::tcgetattr(physicalSlave, &settings) == 0);
+        ::cfmakeraw(&settings);
+        QVERIFY(::tcsetattr(physicalSlave, TCSANOW, &settings) == 0);
+        ::close(physicalSlave);
+
+        {
+            MainWindow window;
+            window.m_enableSpyAlias = false;
+            auto *spyMode = window.findChild<QCheckBox *>("spyModeCheck");
+            auto *portDisplay = window.findChild<QLineEdit *>("spyPortDisplay");
+            QVERIFY(spyMode);
+            QVERIFY(portDisplay);
+            spyMode->setChecked(true);
+            window.requestPortConnection(QString::fromLocal8Bit(physicalPath));
+            QTRY_VERIFY_WITH_TIMEOUT(window.m_isConnected && window.m_spyPtyMaster >= 0, 2000);
+
+            const int appPort = ::open(
+                portDisplay->text().toLocal8Bit().constData(),
+                O_RDWR | O_NOCTTY | O_NONBLOCK);
+            QVERIFY(appPort >= 0);
+            const auto collect = [](int fd, QByteArray &output) {
+                char buffer[64];
+                ssize_t count = 0;
+                while ((count = ::read(fd, buffer, sizeof(buffer))) > 0) {
+                    output.append(buffer, static_cast<qsizetype>(count));
+                }
+                return output.size();
+            };
+
+            const QByteArray appData("app-to-device");
+            QCOMPARE(::write(appPort, appData.constData(), appData.size()), appData.size());
+            QByteArray receivedByDevice;
+            QTRY_VERIFY_WITH_TIMEOUT(
+                collect(physicalMaster, receivedByDevice) >= appData.size(), 2000);
+            QCOMPARE(receivedByDevice, appData);
+
+            const QByteArray deviceData("device-to-app");
+            QCOMPARE(::write(physicalMaster, deviceData.constData(), deviceData.size()),
+                     deviceData.size());
+            QByteArray receivedByApp;
+            QTRY_VERIFY_WITH_TIMEOUT(
+                collect(appPort, receivedByApp) >= deviceData.size(), 2000);
+            QCOMPARE(receivedByApp, deviceData);
+            ::close(appPort);
+        }
+        ::close(physicalMaster);
+#endif
     }
 
     void preferenceSurvivesWindowRecreation() {

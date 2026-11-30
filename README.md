@@ -11,6 +11,7 @@ A high-performance C++ implementation of the Serial Terminal with Python plugin 
 - **Dynamic Rendering**: Chunked re-rendering of session history when toggling Hex/Text or changing decoders.
 - **Cross-Platform**: Support for Linux, macOS, and Windows.
 - **Smart Auto-scroll**: Intelligently pauses scrolling when inspecting historical data.
+- **Linux Spy Mode**: Proxy a physical serial port through a virtual PTY and monitor both directions while another app communicates.
 - **Light and Dark Themes**: Switch using the **Theme** dropdown. Your choice is saved across restarts; the first launch follows the desktop's current light/dark palette. Dark mode uses charcoal backgrounds, soft grey text, and muted green sent data to reduce glare. Switching themes recolours existing output without resetting decoders or changing your scroll position.
 
 ## Prerequisites
@@ -57,6 +58,9 @@ Connect directly to a device path without adding it to the detected-port list:
 ```
 
 The baud rate defaults to the value selected in the UI (115200 by default). Run `./build/serial-terminal-qt --help` to see the available options.
+
+### Spy Mode (Linux)
+Select **Spy mode** before connecting, choose the physical serial port and baud rate, then click **Connect**. Point the other application to the displayed virtual port instead of the physical port. The terminal forwards bytes both ways and displays traffic sent by the app and received from the device. Spy mode owns the physical port, so the other app must use the virtual PTY; it cannot continue opening `/dev/ttyUSB0` directly. The app first provides `/dev/pts/...`, then requests administrator authorization to create the more widely recognized `/dev/ttySpy0` symlink. If authorization is unavailable or denied, use the displayed `/dev/pts/...` path. The alias is removed when spy mode disconnects. Set the physical baud rate in this app; baud settings applied by the other app to the PTY do not change the hardware port. Manual sending is disabled while spying.
 
 ## Python Plugin System
 

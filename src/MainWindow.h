@@ -19,6 +19,11 @@
 #include "SerialWorker.h"
 #include "PluginManager.h"
 
+class QLabel;
+class QLineEdit;
+class QProcess;
+class QSocketNotifier;
+
 struct LogEntry {
     QString type; // RX, TX, INFO
     QByteArray data;
@@ -73,6 +78,14 @@ private:
     void initUi();
     void applyTheme();
     void updateConnectionButtonStyle();
+    void updateSpyModeUi();
+    bool createSpyPty(QString &error);
+    void requestSpyTtyAlias(const QString &ptyPath);
+    void requestSpyTtyAliasRemoval(const QString &ptyPath);
+    void closeSpyPty();
+    void readSpyPty();
+    void drainSpyPtyOutput();
+    void forwardToSpyPty(const QByteArray &data);
     QColor terminalTextColor(const QString &entryType, int ansiColor = -1,
                              bool dim = false) const;
     void logEvent(const QString &type, const QByteArray &data, bool streaming = false);
@@ -108,6 +121,12 @@ private:
     QComboBox *m_decoderCombo;
     QComboBox *m_sendInput;
     QComboBox *m_themeCombo;
+    QCheckBox *m_spyModeCheck;
+    QLabel *m_spyPortLabel;
+    QLineEdit *m_spyPortDisplay;
+    QSocketNotifier *m_spyReadNotifier = nullptr;
+    QSocketNotifier *m_spyWriteNotifier = nullptr;
+    QProcess *m_spyAliasProcess = nullptr;
 
     // Backend
     QThread *m_serialThread;
@@ -139,6 +158,14 @@ private:
     bool m_loadingHistoryPage = false;
     bool m_terminalLineOpen = false;
     bool m_isConnected = false;
+    bool m_enableSpyAlias = true;
+    bool m_destroying = false;
+    bool m_spyAliasActive = false;
+    int m_spyPtyMaster = -1;
+    int m_spyPtySlave = -1;
+    QString m_spyPtyPath;
+    QByteArray m_spyPtyOutput;
+    qsizetype m_spyPtyOutputOffset = 0;
 };
 
 #endif // MAINWINDOW_H

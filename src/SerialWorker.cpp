@@ -21,7 +21,9 @@ void SerialWorker::connectPort(const QString &portName, int baud, int dataBits, 
     if (m_serialPort->open(QIODevice::ReadWrite)) {
         emit connectionStatusChanged(true, "Connected");
     } else {
-        emit errorOccurred(m_serialPort->errorString());
+        const QString error = m_serialPort->errorString();
+        emit errorOccurred(error);
+        emit connectionStatusChanged(false, "Connection failed: " + error);
     }
 }
 
