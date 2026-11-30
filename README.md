@@ -12,6 +12,9 @@ A high-performance C++ implementation of the Serial Terminal with Python plugin 
 - **Cross-Platform**: Support for Linux, macOS, and Windows.
 - **Smart Auto-scroll**: Intelligently pauses scrolling when inspecting historical data.
 - **Send History**: Reuse the last 50 unique send inputs from the send dropdown. On Linux, history is stored as plaintext in `~/.cache/serial-monitor/history`.
+- **Configurable Send Terminators**: Choose None, LF, CR, or CRLF for text sends; Hex sends remain unchanged.
+- **Named Send Presets**: Save payloads with their Text/Hex mode and line ending. Selecting a preset loads it into the send controls without transmitting.
+- **Connection Profiles**: Save and restore the port, baud rate, and Spy mode without automatically connecting.
 - **Linux Spy Mode**: Proxy a physical serial port through a virtual PTY and monitor both directions while another app communicates.
 - **Light and Dark Themes**: Switch using the **Theme** dropdown. Your choice is saved across restarts; the first launch follows the desktop's current light/dark palette. Dark mode uses charcoal backgrounds, soft grey text, and muted green sent data to reduce glare. Switching themes recolours existing output without resetting decoders or changing your scroll position.
 

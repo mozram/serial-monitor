@@ -2,12 +2,18 @@
 #include <QVBoxLayout>
 #include <QHBoxLayout>
 #include <QDir>
+#include <QDialog>
+#include <QDialogButtonBox>
 #include <QFileInfo>
+#include <QFormLayout>
+#include <QInputDialog>
 #include <QLabel>
 #include <QGroupBox>
+#include <QListWidget>
 #include <QSerialPortInfo>
 #include <QMessageBox>
 #include <QFileDialog>
+#include <QMenu>
 #include <QStandardPaths>
 #include <QStatusBar>
 #include <QScrollBar>
@@ -29,6 +35,7 @@
 #include <QDebug>
 #include <QApplication>
 #include <QSettings>
+#include <QToolButton>
 #include <QProcess>
 #include <QSocketNotifier>
 #include <array>
@@ -58,6 +65,13 @@ struct StyledTextRun {
 QString sendHistoryFilePath() {
     return QDir(QStandardPaths::writableLocation(QStandardPaths::GenericCacheLocation))
         .filePath("serial-monitor/history");
+}
+
+void populateLineEndings(QComboBox *combo) {
+    combo->addItem("None", QByteArray());
+    combo->addItem("LF", QByteArray("\n"));
+    combo->addItem("CR", QByteArray("\r"));
+    combo->addItem("CRLF", QByteArray("\r\n"));
 }
 
 QVector<StyledTextRun> parseAnsiSgr(const QString &text) {
@@ -176,6 +190,7 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
 
     m_serialThread->start();
     refreshPorts();
+    restoreLastConnectionProfile();
 }
 
 MainWindow::~MainWindow() {
@@ -200,9 +215,11 @@ void MainWindow::initUi() {
     // Connection Group
     QGroupBox *connGroup = new QGroupBox("Connection Settings", this);
     connGroup->setToolTip("Configure the serial port and connection speed.");
-    QHBoxLayout *connLayout = new QHBoxLayout(connGroup);
+    QVBoxLayout *connGroupLayout = new QVBoxLayout(connGroup);
+    QHBoxLayout *connLayout = new QHBoxLayout();
 
     m_portCombo = new QComboBox(this);
+    m_portCombo->setObjectName("portCombo");
     m_portCombo->setToolTip("Select the serial port to connect to.");
     connect(m_portCombo, QOverload<int>::of(&QComboBox::activated), this,
             [this](int) { m_commandLinePort.clear(); });
@@ -211,6 +228,7 @@ void MainWindow::initUi() {
     connect(refreshBtn, &QPushButton::clicked, this, &MainWindow::refreshPorts);
 
     m_baudCombo = new QComboBox(this);
+    m_baudCombo->setObjectName("baudCombo");
     m_baudCombo->addItems({"9600", "19200", "38400", "57600", "115200", "230400", "460800", "921600"});
     m_baudCombo->setCurrentText("115200");
     m_baudCombo->setToolTip("Select the baud rate used by the serial connection.");
@@ -252,7 +270,38 @@ void MainWindow::initUi() {
     connLayout->addWidget(m_spyPortLabel);
     connLayout->addWidget(m_spyPortDisplay);
     connLayout->addWidget(m_connectBtn);
+
+    QHBoxLayout *profileLayout = new QHBoxLayout();
+    QLabel *profileLabel = new QLabel("Profile:", this);
+    m_connectionProfileCombo = new QComboBox(this);
+    m_connectionProfileCombo->setObjectName("connectionProfileCombo");
+    m_connectionProfileCombo->addItem("Select profile", QString());
+    m_connectionProfileCombo->setToolTip("Load a saved serial connection profile.");
+    m_connectionProfileCombo->setMinimumWidth(140);
+    m_saveProfileBtn = new QPushButton("Save Profile", this);
+    m_saveProfileBtn->setObjectName("saveProfileButton");
+    m_saveProfileBtn->setToolTip("Save the current port, baud rate, and Spy mode as a profile.");
+    m_deleteProfileBtn = new QPushButton("Delete Profile", this);
+    m_deleteProfileBtn->setObjectName("deleteProfileButton");
+    m_deleteProfileBtn->setToolTip("Delete the selected connection profile.");
+    profileLayout->addWidget(profileLabel);
+    profileLayout->addWidget(m_connectionProfileCombo);
+    profileLayout->addWidget(m_saveProfileBtn);
+    profileLayout->addWidget(m_deleteProfileBtn);
+    profileLayout->addStretch();
+
+    connGroupLayout->addLayout(connLayout);
+    connGroupLayout->addLayout(profileLayout);
     mainLayout->addWidget(connGroup);
+
+    connect(m_connectionProfileCombo, QOverload<int>::of(&QComboBox::activated),
+            this, &MainWindow::applyConnectionProfile);
+    connect(m_connectionProfileCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
+            this, [this](int) { updateConnectionProfileControls(); });
+    connect(m_saveProfileBtn, &QPushButton::clicked,
+            this, &MainWindow::saveCurrentConnectionProfile);
+    connect(m_deleteProfileBtn, &QPushButton::clicked,
+            this, &MainWindow::deleteCurrentConnectionProfile);
 
     // Terminal Options
     QHBoxLayout *optLayout = new QHBoxLayout();
@@ -380,15 +429,32 @@ void MainWindow::initUi() {
     m_sendBtn = new QPushButton("Send", this);
     m_sendBtn->setEnabled(false);
     m_sendBtn->setToolTip("Send the entered data over the serial connection.");
-    m_newlineCheck = new QCheckBox("Add Newline", this);
-    m_newlineCheck->setChecked(true);
-    m_newlineCheck->setToolTip("Append a newline character in Text mode.");
+    QLabel *lineEndingLabel = new QLabel("Ending:", this);
+    m_lineEndingCombo = new QComboBox(this);
+    m_lineEndingCombo->setObjectName("lineEndingCombo");
+    populateLineEndings(m_lineEndingCombo);
+    m_lineEndingCombo->setCurrentIndex(m_lineEndingCombo->findData(QByteArray("\n")));
+    m_lineEndingCombo->setToolTip("Append this line ending to Text sends. Hex sends are unchanged.");
+    m_lineEndingCombo->setMaximumWidth(90);
 
-    sendInputLayout->addWidget(m_sendInput);
-    sendInputLayout->addWidget(m_newlineCheck);
+    m_sendPresetsBtn = new QToolButton(this);
+    m_sendPresetsBtn->setObjectName("sendPresetsButton");
+    m_sendPresetsBtn->setText("Presets");
+    m_sendPresetsBtn->setToolTip("Load or manage named send presets.");
+    m_sendPresetsBtn->setPopupMode(QToolButton::InstantPopup);
+    m_sendPresetsBtn->setMenu(new QMenu(m_sendPresetsBtn));
+
+    sendInputLayout->addWidget(m_sendInput, 1);
+    sendInputLayout->addWidget(lineEndingLabel);
+    sendInputLayout->addWidget(m_lineEndingCombo);
+    sendInputLayout->addWidget(m_sendPresetsBtn);
     sendInputLayout->addWidget(m_sendBtn);
     sendGroupLayout->addLayout(sendInputLayout);
     mainLayout->addWidget(sendGroup);
+
+    loadSendPresets();
+    loadConnectionProfiles();
+    updateConnectionProfileControls();
 
     connect(m_sendBtn, &QPushButton::clicked, this, &MainWindow::sendData);
     connect(m_sendInput->lineEdit(), &QLineEdit::returnPressed, this, &MainWindow::sendData);
@@ -593,6 +659,7 @@ void MainWindow::requestPortConnection(const QString &portName) {
 void MainWindow::updateConnectionStatus(bool connected, const QString &msg) {
     if (!connected) closeSpyPty();
     m_isConnected = connected;
+    updateConnectionProfileControls();
     if (connected && m_spyModeCheck->isChecked()) {
         QString error;
         if (!createSpyPty(error)) {
@@ -624,7 +691,8 @@ void MainWindow::updateSpyModeUi() {
     m_sendInput->setEnabled(!spyMode);
     m_sendTextRadio->setEnabled(!spyMode);
     m_sendHexRadio->setEnabled(!spyMode);
-    m_newlineCheck->setEnabled(!spyMode);
+    m_lineEndingCombo->setEnabled(!spyMode);
+    m_sendPresetsBtn->setEnabled(!spyMode);
 }
 
 void MainWindow::loadSendHistory() {
@@ -683,6 +751,432 @@ void MainWindow::saveSendHistory() {
         qWarning() << "Failed to commit send history:" << historyFile.errorString();
         statusBar()->showMessage("Could not save send history.", 5000);
     }
+}
+
+void MainWindow::loadSendPresets() {
+    m_sendPresets.clear();
+    QSettings settings("SerialTerminal", "SerialTerminal");
+    const int count = settings.beginReadArray("sendPresets");
+    for (int i = 0; i < count; ++i) {
+        settings.setArrayIndex(i);
+        SendPreset preset;
+        preset.name = settings.value("name").toString().trimmed();
+        preset.payload = settings.value("payload").toString();
+        preset.hexMode = settings.value("hexMode", false).toBool();
+        preset.lineEnding = settings.value("lineEnding", QByteArray("\n")).toByteArray();
+        if (preset.name.isEmpty() || preset.payload.isEmpty()) {
+            qWarning() << "Ignoring invalid send preset at index" << i;
+            continue;
+        }
+        m_sendPresets.append(preset);
+    }
+    settings.endArray();
+    rebuildSendPresetsMenu();
+}
+
+void MainWindow::saveSendPresets() {
+    QSettings settings("SerialTerminal", "SerialTerminal");
+    settings.beginWriteArray("sendPresets", m_sendPresets.size());
+    for (int i = 0; i < m_sendPresets.size(); ++i) {
+        settings.setArrayIndex(i);
+        const SendPreset &preset = m_sendPresets[i];
+        settings.setValue("name", preset.name);
+        settings.setValue("payload", preset.payload);
+        settings.setValue("hexMode", preset.hexMode);
+        settings.setValue("lineEnding", preset.lineEnding);
+    }
+    settings.endArray();
+    settings.sync();
+    if (settings.status() != QSettings::NoError) {
+        qWarning() << "Failed to save send presets:" << settings.status();
+        statusBar()->showMessage("Could not save send presets.", 5000);
+    }
+}
+
+void MainWindow::rebuildSendPresetsMenu() {
+    QMenu *menu = m_sendPresetsBtn->menu();
+    menu->clear();
+    for (int i = 0; i < m_sendPresets.size(); ++i) {
+        QAction *action = menu->addAction(m_sendPresets[i].name);
+        connect(action, &QAction::triggered, this, [this, i]() {
+            loadSendPreset(i);
+        });
+    }
+    if (!m_sendPresets.isEmpty()) menu->addSeparator();
+    menu->addAction("Save current as preset...", this, &MainWindow::saveCurrentSendPreset);
+    menu->addAction("Manage presets...", this, &MainWindow::manageSendPresets);
+}
+
+void MainWindow::loadSendPreset(int index) {
+    if (index < 0 || index >= m_sendPresets.size()) return;
+
+    const SendPreset &preset = m_sendPresets[index];
+    m_sendInput->setCurrentText(preset.payload);
+    m_sendHexRadio->setChecked(preset.hexMode);
+    m_sendTextRadio->setChecked(!preset.hexMode);
+    const int lineEndingIndex = m_lineEndingCombo->findData(preset.lineEnding);
+    m_lineEndingCombo->setCurrentIndex(lineEndingIndex >= 0
+        ? lineEndingIndex : m_lineEndingCombo->findData(QByteArray()));
+}
+
+void MainWindow::saveCurrentSendPreset() {
+    const QString payload = m_sendInput->currentText();
+    if (payload.isEmpty()) {
+        QMessageBox::warning(this, "Preset Error", "Enter data before saving a send preset.");
+        return;
+    }
+
+    bool accepted = false;
+    const QString name = QInputDialog::getText(
+        this, "Save Send Preset", "Preset name:", QLineEdit::Normal, QString(), &accepted).trimmed();
+    if (!accepted) return;
+    if (name.isEmpty()) {
+        QMessageBox::warning(this, "Preset Error", "A preset name is required.");
+        return;
+    }
+
+    int existingIndex = -1;
+    for (int i = 0; i < m_sendPresets.size(); ++i) {
+        if (m_sendPresets[i].name.compare(name, Qt::CaseInsensitive) == 0) {
+            existingIndex = i;
+            break;
+        }
+    }
+    if (existingIndex >= 0
+        && QMessageBox::question(
+               this, "Replace Preset", "A preset with this name already exists. Replace it?")
+            != QMessageBox::Yes) {
+        return;
+    }
+
+    const SendPreset preset{
+        name,
+        payload,
+        m_sendHexRadio->isChecked(),
+        m_lineEndingCombo->currentData().toByteArray()
+    };
+    if (existingIndex >= 0) {
+        m_sendPresets[existingIndex] = preset;
+    } else {
+        m_sendPresets.append(preset);
+    }
+    saveSendPresets();
+    rebuildSendPresetsMenu();
+}
+
+void MainWindow::manageSendPresets() {
+    QDialog dialog(this);
+    dialog.setWindowTitle("Manage Send Presets");
+    dialog.resize(560, 360);
+
+    QVBoxLayout *dialogLayout = new QVBoxLayout(&dialog);
+    QHBoxLayout *contentLayout = new QHBoxLayout();
+    QListWidget *presetList = new QListWidget(&dialog);
+    QFormLayout *fieldsLayout = new QFormLayout();
+    QLineEdit *nameEdit = new QLineEdit(&dialog);
+    QLineEdit *payloadEdit = new QLineEdit(&dialog);
+    QComboBox *modeCombo = new QComboBox(&dialog);
+    modeCombo->addItem("Text", false);
+    modeCombo->addItem("Hex", true);
+    QComboBox *lineEndingCombo = new QComboBox(&dialog);
+    populateLineEndings(lineEndingCombo);
+    fieldsLayout->addRow("Name:", nameEdit);
+    fieldsLayout->addRow("Payload:", payloadEdit);
+    fieldsLayout->addRow("Mode:", modeCombo);
+    fieldsLayout->addRow("Line ending:", lineEndingCombo);
+    contentLayout->addWidget(presetList, 1);
+    contentLayout->addLayout(fieldsLayout, 2);
+    dialogLayout->addLayout(contentLayout);
+
+    for (const SendPreset &preset : m_sendPresets) {
+        presetList->addItem(preset.name);
+    }
+
+    QHBoxLayout *editButtonsLayout = new QHBoxLayout();
+    QPushButton *newButton = new QPushButton("New", &dialog);
+    QPushButton *saveButton = new QPushButton("Save preset", &dialog);
+    QPushButton *deleteButton = new QPushButton("Delete", &dialog);
+    editButtonsLayout->addWidget(newButton);
+    editButtonsLayout->addWidget(saveButton);
+    editButtonsLayout->addWidget(deleteButton);
+    editButtonsLayout->addStretch();
+    dialogLayout->addLayout(editButtonsLayout);
+
+    QDialogButtonBox *dialogButtons = new QDialogButtonBox(
+        QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
+    dialogLayout->addWidget(dialogButtons);
+    connect(dialogButtons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+    connect(dialogButtons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+
+    QList<SendPreset> editedPresets = m_sendPresets;
+    const auto populateFields = [&]() {
+        const int row = presetList->currentRow();
+        const bool hasSelection = row >= 0 && row < editedPresets.size();
+        deleteButton->setEnabled(hasSelection);
+        if (!hasSelection) {
+            nameEdit->clear();
+            payloadEdit->clear();
+            modeCombo->setCurrentIndex(0);
+            lineEndingCombo->setCurrentIndex(lineEndingCombo->findData(QByteArray("\n")));
+            return;
+        }
+
+        const SendPreset &preset = editedPresets[row];
+        nameEdit->setText(preset.name);
+        payloadEdit->setText(preset.payload);
+        modeCombo->setCurrentIndex(modeCombo->findData(preset.hexMode));
+        int endingIndex = lineEndingCombo->findData(preset.lineEnding);
+        if (endingIndex < 0) endingIndex = lineEndingCombo->findData(QByteArray());
+        lineEndingCombo->setCurrentIndex(endingIndex);
+    };
+    connect(presetList, &QListWidget::currentRowChanged, &dialog,
+            [&populateFields](int) { populateFields(); });
+
+    connect(newButton, &QPushButton::clicked, &dialog, [presetList, &populateFields]() {
+        presetList->setCurrentRow(-1);
+        presetList->clearSelection();
+        populateFields();
+    });
+    connect(saveButton, &QPushButton::clicked, &dialog, [this, &dialog, presetList,
+            nameEdit, payloadEdit, modeCombo, lineEndingCombo, &editedPresets, &populateFields]() {
+        const QString name = nameEdit->text().trimmed();
+        if (name.isEmpty() || payloadEdit->text().isEmpty()) {
+            QMessageBox::warning(&dialog, "Preset Error", "Name and payload are required.");
+            return;
+        }
+
+        const int selectedRow = presetList->currentRow();
+        for (int i = 0; i < editedPresets.size(); ++i) {
+            if (i != selectedRow
+                && editedPresets[i].name.compare(name, Qt::CaseInsensitive) == 0) {
+                QMessageBox::warning(&dialog, "Preset Error", "Preset names must be unique.");
+                return;
+            }
+        }
+
+        const SendPreset preset{
+            name,
+            payloadEdit->text(),
+            modeCombo->currentData().toBool(),
+            lineEndingCombo->currentData().toByteArray()
+        };
+        int row = selectedRow;
+        if (row >= 0 && row < editedPresets.size()) {
+            editedPresets[row] = preset;
+        } else {
+            row = editedPresets.size();
+            editedPresets.append(preset);
+        }
+
+        presetList->clear();
+        for (const SendPreset &item : editedPresets) presetList->addItem(item.name);
+        presetList->setCurrentRow(row);
+        populateFields();
+    });
+    connect(deleteButton, &QPushButton::clicked, &dialog, [presetList, &editedPresets,
+            &populateFields]() {
+        const int row = presetList->currentRow();
+        if (row < 0 || row >= editedPresets.size()) return;
+        editedPresets.removeAt(row);
+        delete presetList->takeItem(row);
+        if (editedPresets.isEmpty()) {
+            presetList->setCurrentRow(-1);
+            populateFields();
+        } else {
+            presetList->setCurrentRow(qMin(row, editedPresets.size() - 1));
+        }
+    });
+
+    if (!editedPresets.isEmpty()) presetList->setCurrentRow(0);
+    else populateFields();
+
+    if (dialog.exec() == QDialog::Accepted) {
+        m_sendPresets = editedPresets;
+        saveSendPresets();
+        rebuildSendPresetsMenu();
+    }
+}
+
+void MainWindow::loadConnectionProfiles() {
+    m_connectionProfiles.clear();
+    m_connectionProfileCombo->clear();
+    m_connectionProfileCombo->addItem("Select profile", QString());
+
+    QSettings settings("SerialTerminal", "SerialTerminal");
+    const int count = settings.beginReadArray("connectionProfiles");
+    for (int i = 0; i < count; ++i) {
+        settings.setArrayIndex(i);
+        ConnectionProfile profile;
+        profile.name = settings.value("name").toString().trimmed();
+        profile.port = settings.value("port").toString();
+        profile.baudRate = settings.value("baudRate", 115200).toInt();
+        profile.spyMode = settings.value("spyMode", false).toBool();
+        if (profile.name.isEmpty() || profile.port.isEmpty() || profile.baudRate <= 0
+            || m_baudCombo->findText(QString::number(profile.baudRate)) < 0) {
+            qWarning() << "Ignoring invalid connection profile at index" << i;
+            continue;
+        }
+        m_connectionProfiles.append(profile);
+        m_connectionProfileCombo->addItem(profile.name, profile.name);
+    }
+    settings.endArray();
+}
+
+void MainWindow::saveConnectionProfiles() {
+    QSettings settings("SerialTerminal", "SerialTerminal");
+    settings.beginWriteArray("connectionProfiles", m_connectionProfiles.size());
+    for (int i = 0; i < m_connectionProfiles.size(); ++i) {
+        settings.setArrayIndex(i);
+        const ConnectionProfile &profile = m_connectionProfiles[i];
+        settings.setValue("name", profile.name);
+        settings.setValue("port", profile.port);
+        settings.setValue("baudRate", profile.baudRate);
+        settings.setValue("spyMode", profile.spyMode);
+    }
+    settings.endArray();
+    settings.sync();
+    if (settings.status() != QSettings::NoError) {
+        qWarning() << "Failed to save connection profiles:" << settings.status();
+        statusBar()->showMessage("Could not save connection profiles.", 5000);
+    }
+}
+
+void MainWindow::restoreLastConnectionProfile() {
+    QSettings settings("SerialTerminal", "SerialTerminal");
+    const QString lastProfile = settings.value("connectionProfiles/lastSelected").toString();
+    const int index = m_connectionProfileCombo->findData(lastProfile);
+    if (index > 0) applyConnectionProfile(index);
+}
+
+void MainWindow::applyConnectionProfile(int index) {
+    const int profileIndex = index - 1;
+    if (m_isConnected || profileIndex < 0 || profileIndex >= m_connectionProfiles.size()) return;
+
+    const ConnectionProfile &profile = m_connectionProfiles[profileIndex];
+    int portIndex = m_portCombo->findData(profile.port);
+    if (portIndex < 0) {
+        m_portCombo->addItem(profile.port, profile.port);
+        portIndex = m_portCombo->count() - 1;
+    }
+    m_portCombo->setCurrentIndex(portIndex);
+    m_commandLinePort.clear();
+    m_baudCombo->setCurrentText(QString::number(profile.baudRate));
+    m_spyModeCheck->setChecked(profile.spyMode && m_spyModeCheck->isEnabled());
+    m_connectionProfileCombo->setCurrentIndex(index);
+
+    QSettings settings("SerialTerminal", "SerialTerminal");
+    settings.setValue("connectionProfiles/lastSelected", profile.name);
+    settings.sync();
+    if (settings.status() != QSettings::NoError) {
+        qWarning() << "Failed to save selected connection profile:" << settings.status();
+        statusBar()->showMessage("Could not save the selected connection profile.", 5000);
+    }
+}
+
+void MainWindow::saveCurrentConnectionProfile() {
+    const QString port = m_commandLinePort.isEmpty()
+        ? m_portCombo->currentData().toString()
+        : m_commandLinePort;
+    if (port.isEmpty()) {
+        QMessageBox::warning(this, "Profile Error", "Select a port before saving a profile.");
+        return;
+    }
+
+    const QString initialName = m_connectionProfileCombo->currentIndex() > 0
+        ? m_connectionProfileCombo->currentText() : QString();
+    bool accepted = false;
+    const QString name = QInputDialog::getText(
+        this, "Save Connection Profile", "Profile name:", QLineEdit::Normal,
+        initialName, &accepted).trimmed();
+    if (!accepted) return;
+    if (name.isEmpty()) {
+        QMessageBox::warning(this, "Profile Error", "A profile name is required.");
+        return;
+    }
+
+    bool baudOk = false;
+    const int baudRate = m_baudCombo->currentText().toInt(&baudOk);
+    if (!baudOk || baudRate <= 0) {
+        QMessageBox::warning(this, "Profile Error", "Select a valid baud rate.");
+        return;
+    }
+
+    int existingIndex = -1;
+    for (int i = 0; i < m_connectionProfiles.size(); ++i) {
+        if (m_connectionProfiles[i].name.compare(name, Qt::CaseInsensitive) == 0) {
+            existingIndex = i;
+            break;
+        }
+    }
+    if (existingIndex >= 0
+        && QMessageBox::question(
+               this, "Replace Profile", "A profile with this name already exists. Replace it?")
+            != QMessageBox::Yes) {
+        return;
+    }
+
+    const ConnectionProfile profile{
+        name,
+        port,
+        baudRate,
+        m_spyModeCheck->isChecked()
+    };
+    if (existingIndex >= 0) {
+        m_connectionProfiles[existingIndex] = profile;
+    } else {
+        m_connectionProfiles.append(profile);
+        existingIndex = m_connectionProfiles.size() - 1;
+    }
+
+    m_connectionProfileCombo->clear();
+    m_connectionProfileCombo->addItem("Select profile", QString());
+    for (const ConnectionProfile &item : m_connectionProfiles) {
+        m_connectionProfileCombo->addItem(item.name, item.name);
+    }
+    m_connectionProfileCombo->setCurrentIndex(existingIndex + 1);
+    saveConnectionProfiles();
+
+    QSettings settings("SerialTerminal", "SerialTerminal");
+    settings.setValue("connectionProfiles/lastSelected", profile.name);
+    settings.sync();
+    if (settings.status() != QSettings::NoError) {
+        qWarning() << "Failed to save selected connection profile:" << settings.status();
+        statusBar()->showMessage("Could not save the selected connection profile.", 5000);
+    }
+    updateConnectionProfileControls();
+}
+
+void MainWindow::deleteCurrentConnectionProfile() {
+    const int index = m_connectionProfileCombo->currentIndex() - 1;
+    if (index < 0 || index >= m_connectionProfiles.size()) return;
+
+    const QString name = m_connectionProfiles[index].name;
+    if (QMessageBox::question(
+            this, "Delete Profile", QString("Delete the profile \"%1\"?").arg(name))
+        != QMessageBox::Yes) {
+        return;
+    }
+
+    m_connectionProfiles.removeAt(index);
+    m_connectionProfileCombo->removeItem(index + 1);
+    m_connectionProfileCombo->setCurrentIndex(0);
+    saveConnectionProfiles();
+
+    QSettings settings("SerialTerminal", "SerialTerminal");
+    settings.remove("connectionProfiles/lastSelected");
+    settings.sync();
+    if (settings.status() != QSettings::NoError) {
+        qWarning() << "Failed to remove selected connection profile:" << settings.status();
+        statusBar()->showMessage("Could not update connection profile settings.", 5000);
+    }
+    updateConnectionProfileControls();
+}
+
+void MainWindow::updateConnectionProfileControls() {
+    const bool enabled = !m_isConnected;
+    m_connectionProfileCombo->setEnabled(enabled);
+    m_saveProfileBtn->setEnabled(enabled);
+    m_deleteProfileBtn->setEnabled(enabled && m_connectionProfileCombo->currentIndex() > 0);
 }
 
 bool MainWindow::createSpyPty(QString &error) {
@@ -1026,7 +1520,7 @@ void MainWindow::sendData() {
         }
     } else {
         data = text.toUtf8();
-        if (m_newlineCheck->isChecked()) data.append('\n');
+        data.append(m_lineEndingCombo->currentData().toByteArray());
     }
 
     QMetaObject::invokeMethod(m_worker, "writeData", Q_ARG(QByteArray, data));

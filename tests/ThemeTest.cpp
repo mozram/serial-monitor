@@ -2,10 +2,12 @@
 #include <QApplication>
 #include <QDir>
 #include <QLineEdit>
+#include <QMenu>
 #include <QScrollBar>
 #include <QSettings>
 #include <QStandardPaths>
 #include <QTemporaryDir>
+#include <QToolButton>
 #include <QTest>
 #include <QTextBlock>
 #include <QFile>
@@ -183,6 +185,99 @@ private slots:
         auto *sendInput = restored.findChild<QComboBox *>("sendInputCombo");
         QVERIFY(sendInput);
         QCOMPARE(sendInput->itemText(0), QString("cached-send-marker"));
+    }
+
+    void textLineEndingsAreAppliedAndHexRemainsExact() {
+        MainWindow window;
+        auto *sendInput = window.findChild<QComboBox *>("sendInputCombo");
+        auto *lineEnding = window.findChild<QComboBox *>("lineEndingCombo");
+        QVERIFY(sendInput);
+        QVERIFY(lineEnding);
+
+        const QList<QPair<QByteArray, QByteArray>> cases = {
+            {QByteArray(), QByteArray("payload")},
+            {QByteArray("\n"), QByteArray("payload\n")},
+            {QByteArray("\r"), QByteArray("payload\r")},
+            {QByteArray("\r\n"), QByteArray("payload\r\n")}
+        };
+        for (const auto &testCase : cases) {
+            lineEnding->setCurrentIndex(lineEnding->findData(testCase.first));
+            sendInput->setCurrentText("payload");
+            QVERIFY(QMetaObject::invokeMethod(&window, "sendData"));
+            QCOMPARE(window.m_logEntries.last().data, testCase.second);
+        }
+
+        window.m_sendHexRadio->setChecked(true);
+        lineEnding->setCurrentIndex(lineEnding->findData(QByteArray("\r\n")));
+        sendInput->setCurrentText("41");
+        QVERIFY(QMetaObject::invokeMethod(&window, "sendData"));
+        QCOMPARE(window.m_logEntries.last().data, QByteArray::fromHex("41"));
+    }
+
+    void selectingSendPresetLoadsWithoutTransmitting() {
+        QSettings settings("SerialTerminal", "SerialTerminal");
+        settings.remove("sendPresets");
+        settings.sync();
+
+        {
+            MainWindow saver;
+            saver.m_sendPresets.append(
+                {"Hex command", "DE AD", true, QByteArray("\r\n")});
+            saver.saveSendPresets();
+        }
+
+        MainWindow window;
+        auto *sendInput = window.findChild<QComboBox *>("sendInputCombo");
+        auto *lineEnding = window.findChild<QComboBox *>("lineEndingCombo");
+        auto *presetsButton = window.findChild<QToolButton *>("sendPresetsButton");
+        QVERIFY(sendInput);
+        QVERIFY(lineEnding);
+        QVERIFY(presetsButton);
+        QVERIFY(presetsButton->menu());
+        QCOMPARE(presetsButton->menu()->actions().first()->text(), QString("Hex command"));
+
+        presetsButton->menu()->actions().first()->trigger();
+        QCOMPARE(sendInput->currentText(), QString("DE AD"));
+        QVERIFY(window.m_sendHexRadio->isChecked());
+        QCOMPARE(lineEnding->currentData().toByteArray(), QByteArray("\r\n"));
+        QVERIFY(window.m_logEntries.isEmpty());
+
+        settings.remove("sendPresets");
+        settings.sync();
+    }
+
+    void connectionProfileRestoresSettingsWithoutConnecting() {
+        QSettings settings("SerialTerminal", "SerialTerminal");
+        settings.remove("connectionProfiles");
+        settings.sync();
+
+        {
+            MainWindow saver;
+            saver.m_connectionProfiles.append({"Bench", "TESTPORT", 57600, false});
+            saver.saveConnectionProfiles();
+        }
+
+        settings.setValue("connectionProfiles/lastSelected", "Bench");
+        settings.sync();
+        QCOMPARE(settings.status(), QSettings::NoError);
+
+        MainWindow window;
+        auto *port = window.findChild<QComboBox *>("portCombo");
+        auto *baud = window.findChild<QComboBox *>("baudCombo");
+        auto *profile = window.findChild<QComboBox *>("connectionProfileCombo");
+        auto *deleteProfileButton = window.findChild<QPushButton *>("deleteProfileButton");
+        QVERIFY(port);
+        QVERIFY(baud);
+        QVERIFY(profile);
+        QVERIFY(deleteProfileButton);
+        QCOMPARE(port->currentData().toString(), QString("TESTPORT"));
+        QCOMPARE(baud->currentText(), QString("57600"));
+        QCOMPARE(profile->currentText(), QString("Bench"));
+        QVERIFY(deleteProfileButton->isEnabled());
+        QVERIFY(!window.m_isConnected);
+
+        settings.remove("connectionProfiles");
+        settings.sync();
     }
 
     void ansiColorsRenderAsThemeAwareTextRuns() {

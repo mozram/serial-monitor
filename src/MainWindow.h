@@ -3,6 +3,7 @@
 
 #include <QMainWindow>
 #include <QPlainTextEdit>
+#include <QByteArray>
 #include <QResizeEvent>
 #include <QTextCursor>
 #include <QComboBox>
@@ -13,6 +14,7 @@
 #include <QTimer>
 #include <QThread>
 #include <QHash>
+#include <QList>
 #include <QQueue>
 #include <QColor>
 #include <optional>
@@ -21,6 +23,7 @@
 
 class QLabel;
 class QLineEdit;
+class QToolButton;
 class QProcess;
 class QSocketNotifier;
 
@@ -75,12 +78,39 @@ private:
         std::optional<QString> decodedText;
     };
 
+    struct SendPreset {
+        QString name;
+        QString payload;
+        bool hexMode = false;
+        QByteArray lineEnding;
+    };
+
+    struct ConnectionProfile {
+        QString name;
+        QString port;
+        int baudRate = 115200;
+        bool spyMode = false;
+    };
+
     void initUi();
     void applyTheme();
     void updateConnectionButtonStyle();
     void updateSpyModeUi();
+    void updateConnectionProfileControls();
     void loadSendHistory();
     void saveSendHistory();
+    void loadSendPresets();
+    void saveSendPresets();
+    void rebuildSendPresetsMenu();
+    void loadSendPreset(int index);
+    void saveCurrentSendPreset();
+    void manageSendPresets();
+    void loadConnectionProfiles();
+    void saveConnectionProfiles();
+    void restoreLastConnectionProfile();
+    void applyConnectionProfile(int index);
+    void saveCurrentConnectionProfile();
+    void deleteCurrentConnectionProfile();
     bool createSpyPty(QString &error);
     void requestSpyTtyAlias(const QString &ptyPath);
     void requestSpyTtyAliasRemoval(const QString &ptyPath);
@@ -115,14 +145,18 @@ private:
     // UI Components
     QComboBox *m_portCombo, *m_baudCombo, *m_dataBitsCombo, *m_stopBitsCombo, *m_parityCombo;
     QPushButton *m_connectBtn, *m_sendBtn;
+    QPushButton *m_saveProfileBtn, *m_deleteProfileBtn;
     QPlainTextEdit *m_terminalDisplay;
-    QCheckBox *m_hexCheck, *m_newlineCheck;
+    QCheckBox *m_hexCheck;
     QCheckBox *m_hysteresisEnabledCheck;
     QRadioButton *m_sendTextRadio, *m_sendHexRadio;
     QSpinBox *m_hysteresisSpin;
     QComboBox *m_decoderCombo;
     QComboBox *m_sendInput;
+    QComboBox *m_lineEndingCombo;
+    QComboBox *m_connectionProfileCombo;
     QComboBox *m_themeCombo;
+    QToolButton *m_sendPresetsBtn;
     QCheckBox *m_spyModeCheck;
     QLabel *m_spyPortLabel;
     QLineEdit *m_spyPortDisplay;
@@ -144,6 +178,8 @@ private:
     QTimer *m_rebuildTimer;
     QList<qsizetype> m_liveEntriesDuringRebuild;
     QHash<QString, QHash<QByteArray, QString>> m_decoderCache;
+    QList<SendPreset> m_sendPresets;
+    QList<ConnectionProfile> m_connectionProfiles;
     qsizetype m_displayStartIndex = 0;
     qsizetype m_displayEndIndex = 0;
     qsizetype m_lastProcessedHistoryEnd = 0;
