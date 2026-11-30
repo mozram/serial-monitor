@@ -30,6 +30,12 @@ endif()
 add_executable(serial-terminal-qt WIN32
     src/main.cpp
     src/MainWindow.cpp
+    src/MainWindowTheme.cpp
+    src/MainWindowConnection.cpp
+    src/MainWindowSpy.cpp
+    src/MainWindowSend.cpp
+    src/MainWindowSearch.cpp
+    src/MainWindowTerminal.cpp
     src/MainWindow.h
     src/SerialWorker.cpp
     src/SerialWorker.h
@@ -57,6 +63,12 @@ if(BUILD_TESTING)
   add_executable(theme-test
       tests/ThemeTest.cpp
       src/MainWindow.cpp
+      src/MainWindowTheme.cpp
+      src/MainWindowConnection.cpp
+      src/MainWindowSpy.cpp
+      src/MainWindowSend.cpp
+      src/MainWindowSearch.cpp
+      src/MainWindowTerminal.cpp
       src/MainWindow.h
       src/SerialWorker.cpp
       src/SerialWorker.h

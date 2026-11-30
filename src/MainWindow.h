@@ -4,6 +4,7 @@
 #include <QMainWindow>
 #include <QPlainTextEdit>
 #include <QByteArray>
+#include <QTextFormat>
 #include <QResizeEvent>
 #include <QTextCursor>
 #include <QComboBox>
@@ -65,6 +66,11 @@ private slots:
 private:
     friend class ThemeTest;
 
+    static constexpr int EntryTypeProperty = QTextFormat::UserProperty;
+    static constexpr int AnsiColorProperty = QTextFormat::UserProperty + 1;
+    static constexpr int AnsiDimProperty = QTextFormat::UserProperty + 2;
+    static constexpr int AnsiBoldProperty = QTextFormat::UserProperty + 3;
+
     struct PendingRenderEntry {
         LogEntry entry;
         qsizetype historyIndex = -1;
@@ -104,6 +110,7 @@ private:
     QString selectedPort() const;
     void loadSendHistory();
     void saveSendHistory();
+    void populateLineEndings(QComboBox *combo);
     void loadSendPresets();
     void saveSendPresets();
     void rebuildSendPresetsMenu();
