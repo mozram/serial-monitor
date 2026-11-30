@@ -49,3 +49,23 @@ target_link_libraries(serial-terminal-qt PRIVATE
 if(WIN32 AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
   set(CMAKE_CXX_STANDARD_LIBRARIES "${CMAKE_CXX_STANDARD_LIBRARIES} -lssp")
 endif()
+
+option(BUILD_TESTING "Build automated tests" OFF)
+include(CTest)
+if(BUILD_TESTING)
+  find_package(Qt6 REQUIRED COMPONENTS Test)
+  add_executable(theme-test
+      tests/ThemeTest.cpp
+      src/MainWindow.cpp
+      src/MainWindow.h
+      src/SerialWorker.cpp
+      src/SerialWorker.h
+      src/PluginManager.cpp
+      src/PluginManager.h
+  )
+  target_include_directories(theme-test PRIVATE src)
+  target_link_libraries(theme-test PRIVATE
+      Qt6::Test Qt6::Widgets Qt6::SerialPort Qt6::Core pybind11::embed)
+  add_test(NAME theme-test COMMAND theme-test)
+  set_tests_properties(theme-test PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+endif()

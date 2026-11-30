@@ -10,6 +10,7 @@ A high-performance C++ implementation of the Serial Terminal with Python plugin 
 - **Dynamic Rendering**: Chunked re-rendering of session history when toggling Hex/Text or changing decoders.
 - **Cross-Platform**: Support for Linux, macOS, and Windows.
 - **Smart Auto-scroll**: Intelligently pauses scrolling when inspecting historical data.
+- **Light and Dark Themes**: Switch using the **Theme** dropdown. Your choice is saved across restarts; the first launch follows the desktop's current light/dark palette. Dark mode uses charcoal backgrounds, soft grey text, and muted green sent data to reduce glare. Switching themes recolours existing output without resetting decoders or changing your scroll position.
 
 ## Prerequisites
 
@@ -35,6 +36,15 @@ mkdir build && cd build
 cmake -DCMAKE_BUILD_TYPE=Release ..
 cmake --build . --config Release
 ```
+
+### Theme Tests
+```bash
+cmake -S . -B build -DBUILD_TESTING=ON
+cmake --build build
+ctest --test-dir build --output-on-failure
+```
+
+Tests require Qt 6's Test component and run headlessly with an isolated settings directory.
 
 ### Command-line Port
 Connect directly to a device path without adding it to the detected-port list:

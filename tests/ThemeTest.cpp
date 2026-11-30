@@ -1,0 +1,172 @@
+#include "MainWindow.h"
+#include <QApplication>
+#include <QDir>
+#include <QScrollBar>
+#include <QSettings>
+#include <QTemporaryDir>
+#include <QTest>
+#include <QTextBlock>
+#include <cmath>
+
+class ThemeTest : public QObject {
+    Q_OBJECT
+
+private:
+    QTemporaryDir m_settingsDir;
+    QString m_originalDirectory;
+
+    static double contrast(const QColor &foreground, const QColor &background) {
+        const auto luminance = [](const QColor &color) {
+            const auto linear = [](double channel) {
+                return channel <= 0.04045 ? channel / 12.92
+                    : std::pow((channel + 0.055) / 1.055, 2.4);
+            };
+            return 0.2126 * linear(color.redF()) + 0.7152 * linear(color.greenF())
+                + 0.0722 * linear(color.blueF());
+        };
+        const double a = luminance(foreground);
+        const double b = luminance(background);
+        return (qMax(a, b) + 0.05) / (qMin(a, b) + 0.05);
+    }
+
+    static void verifyTextColours(QPlainTextEdit *terminal, bool dark) {
+        bool sawRx = false;
+        bool sawTx = false;
+        for (QTextBlock block = terminal->document()->begin();
+             block.isValid(); block = block.next()) {
+            for (auto it = block.begin(); !it.atEnd(); ++it) {
+                const QTextFragment fragment = it.fragment();
+                if (!fragment.isValid()) continue;
+                const QTextCharFormat format = fragment.charFormat();
+                const QString type = format.property(QTextFormat::UserProperty).toString();
+                const QColor color = format.foreground().color();
+                const double ratio = contrast(color, terminal->palette().color(QPalette::Base));
+                QVERIFY2(ratio >= 4.5, qPrintable(
+                    QString("Terminal %1 text %2 on %3 has contrast %4; expected at least 4.5.")
+                        .arg(type, color.name(), terminal->palette().color(QPalette::Base).name())
+                        .arg(ratio)));
+                if (dark) QVERIFY2(ratio < 12.0, "Dark terminal text must avoid excessive contrast.");
+                if (type == "TX") {
+                    sawTx = true;
+                    QVERIFY(color.green() > color.red());
+                    QVERIFY(color != terminal->palette().color(QPalette::Text));
+                } else {
+                    sawRx |= type == "RX";
+                    QCOMPARE(color, terminal->palette().color(QPalette::Text));
+                }
+            }
+        }
+        QVERIFY(sawRx);
+        QVERIFY(sawTx);
+    }
+
+private slots:
+    void initTestCase() {
+        QVERIFY(m_settingsDir.isValid());
+        QSettings::setDefaultFormat(QSettings::IniFormat);
+        QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, m_settingsDir.path());
+        m_originalDirectory = QDir::currentPath();
+        QVERIFY(QDir::setCurrent(m_settingsDir.path()));
+        QApplication::setStyle("Fusion");
+    }
+
+    void cleanupTestCase() {
+        QVERIFY(QDir::setCurrent(m_originalDirectory));
+    }
+
+    void firstLaunchUsesDesktopPalette() {
+        for (const QString &mode : {QString("dark"), QString("light")}) {
+            QSettings settings("SerialTerminal", "SerialTerminal");
+            settings.remove("appearance/theme");
+            settings.sync();
+            QPalette desktopPalette = QApplication::palette();
+            desktopPalette.setColor(QPalette::Window, mode == "dark" ? Qt::black : Qt::white);
+            QApplication::setPalette(desktopPalette);
+            MainWindow window;
+            auto *theme = window.findChild<QComboBox *>("themeCombo");
+            QVERIFY(theme);
+            QCOMPARE(theme->currentData().toString(), mode);
+        }
+    }
+
+    void switchingPreservesOutputAndReadingPosition() {
+        MainWindow window;
+        window.show();
+        QCoreApplication::processEvents();
+        auto *theme = window.findChild<QComboBox *>("themeCombo");
+        auto *terminal = window.findChild<QPlainTextEdit *>();
+        QVERIFY(theme);
+        QVERIFY(terminal);
+        theme->setCurrentIndex(theme->findData("light"));
+
+        QByteArray received;
+        for (int i = 0; i < 150; ++i) received += "received-marker\n";
+        QVERIFY(QMetaObject::invokeMethod(&window, "handleDataReceived",
+                                          Q_ARG(QByteArray, received)));
+        QVERIFY(QMetaObject::invokeMethod(&window, "flushLiveRenderBuffer"));
+        QComboBox *sendInput = nullptr;
+        for (QComboBox *combo : window.findChildren<QComboBox *>()) {
+            if (combo->isEditable()) sendInput = combo;
+        }
+        QVERIFY(sendInput);
+        sendInput->setCurrentText("sent-marker");
+        QVERIFY(QMetaObject::invokeMethod(&window, "sendData"));
+        QCoreApplication::processEvents();
+
+        QScrollBar *scrollBar = terminal->verticalScrollBar();
+        QVERIFY(scrollBar->maximum() > 10);
+        scrollBar->setValue(scrollBar->maximum() / 2);
+        QTextCursor selection(terminal->document());
+        selection.setPosition(2);
+        selection.setPosition(8, QTextCursor::KeepAnchor);
+        terminal->setTextCursor(selection);
+        QCoreApplication::processEvents();
+        const int scrollPosition = scrollBar->value();
+        const QString text = terminal->toPlainText();
+
+        for (const QString &mode : {QString("dark"), QString("light")}) {
+            theme->setCurrentIndex(theme->findData(mode));
+            QCoreApplication::processEvents();
+            QCOMPARE(terminal->toPlainText(), text);
+            QCOMPARE(scrollBar->value(), scrollPosition);
+            QCOMPARE(terminal->textCursor().position(), selection.position());
+            QCOMPARE(terminal->textCursor().anchor(), selection.anchor());
+            verifyTextColours(terminal, mode == "dark");
+        }
+
+        theme->setCurrentIndex(theme->findData("dark"));
+        scrollBar->setValue(scrollBar->maximum());
+        QVERIFY(QMetaObject::invokeMethod(&window, "handleDataReceived",
+                                          Q_ARG(QByteArray, QByteArray("new-received-marker\n"))));
+        QVERIFY(QMetaObject::invokeMethod(&window, "flushLiveRenderBuffer"));
+        QVERIFY(terminal->toPlainText().contains("new-received-marker"));
+        verifyTextColours(terminal, true);
+
+        for (QCheckBox *check : window.findChildren<QCheckBox *>()) {
+            if (check->text() == "Hex") check->setChecked(true);
+        }
+        QCoreApplication::processEvents();
+        QVERIFY(terminal->toPlainText().contains("6E 65 77"));
+        verifyTextColours(terminal, true);
+    }
+
+    void preferenceSurvivesWindowRecreation() {
+        {
+            MainWindow window;
+            auto *theme = window.findChild<QComboBox *>("themeCombo");
+            QVERIFY(theme);
+            theme->setCurrentIndex(theme->findData("light"));
+            theme->setCurrentIndex(theme->findData("dark"));
+        }
+        MainWindow restored;
+        auto *theme = restored.findChild<QComboBox *>("themeCombo");
+        QVERIFY(theme);
+        QCOMPARE(theme->currentData().toString(), QString("dark"));
+        auto *terminal = restored.findChild<QPlainTextEdit *>();
+        QVERIFY(terminal);
+        QVERIFY(terminal->palette().color(QPalette::Base).lightness() < 128);
+    }
+};
+
+QTEST_MAIN(ThemeTest)
+#include "ThemeTest.moc"

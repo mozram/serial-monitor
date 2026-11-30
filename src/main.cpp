@@ -2,10 +2,15 @@
 #include <QCommandLineOption>
 #include <QCommandLineParser>
 #include <QIcon>
+#include <QPalette>
 #include "MainWindow.h"
 
 int main(int argc, char *argv[]) {
     QApplication app(argc, argv);
+    const QPalette desktopPalette = app.palette();
+    // Native styles can ignore custom palettes; Fusion keeps both themes consistent.
+    app.setStyle("Fusion");
+    app.setPalette(desktopPalette);
     app.setWindowIcon(QIcon(":/assets/icon2.png"));
 
     QCommandLineParser parser;

@@ -25,6 +25,8 @@
 #include <QTextStream>
 #include <QStringConverter>
 #include <QDebug>
+#include <QApplication>
+#include <QSettings>
 
 MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
     initUi();
@@ -107,7 +109,6 @@ void MainWindow::initUi() {
     m_baudCombo->setToolTip("Select the baud rate used by the serial connection.");
 
     m_connectBtn = new QPushButton("Connect", this);
-    m_connectBtn->setStyleSheet("background-color: #4CAF50; color: white; font-weight: bold;");
     m_connectBtn->setToolTip("Open or close the serial connection.");
     connect(m_connectBtn, &QPushButton::clicked, this, &MainWindow::toggleConnection);
 
@@ -164,6 +165,15 @@ void MainWindow::initUi() {
         "Select None or a Python decoder plugin from the plugins folder.");
     optLayout->addWidget(m_decoderCombo);
     optLayout->addStretch();
+    QLabel *themeLabel = new QLabel("Theme:", this);
+    m_themeCombo = new QComboBox(this);
+    m_themeCombo->setObjectName("themeCombo");
+    m_themeCombo->addItem("Light", "light");
+    m_themeCombo->addItem("Dark", "dark");
+    m_themeCombo->setToolTip("Switch between light and dark mode. Your choice is saved.");
+    themeLabel->setBuddy(m_themeCombo);
+    optLayout->addWidget(themeLabel);
+    optLayout->addWidget(m_themeCombo);
     mainLayout->addLayout(optLayout);
     
     connect(m_decoderCombo, QOverload<int>::of(&QComboBox::activated), this, [this](int) {
@@ -278,6 +288,101 @@ void MainWindow::initUi() {
 
     setWindowTitle("Serial Terminal");
     resize(900, 700);
+
+    QSettings settings("SerialTerminal", "SerialTerminal");
+    const QString defaultTheme = palette().color(QPalette::Window).lightness() < 128
+        ? "dark" : "light";
+    const QString savedTheme = settings.value("appearance/theme", defaultTheme).toString();
+    const int themeIndex = m_themeCombo->findData(savedTheme);
+    if (themeIndex < 0) qWarning() << "Invalid saved theme:" << savedTheme;
+    m_themeCombo->setCurrentIndex(themeIndex >= 0
+        ? themeIndex : m_themeCombo->findData(defaultTheme));
+    applyTheme();
+    connect(m_themeCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
+            this, [this](int) {
+                applyTheme();
+                QSettings settings("SerialTerminal", "SerialTerminal");
+                settings.setValue("appearance/theme", m_themeCombo->currentData());
+                settings.sync();
+                if (settings.status() != QSettings::NoError) {
+                    qWarning() << "Failed to save theme preference:" << settings.status();
+                    statusBar()->showMessage("Could not save the theme preference.");
+                }
+            });
+}
+
+QColor MainWindow::terminalTextColor(const QString &entryType) const {
+    const bool dark = m_themeCombo->currentData().toString() == "dark";
+    if (entryType == "TX") return QColor(dark ? "#91b59b" : "#27623c");
+    return m_terminalDisplay->palette().color(QPalette::Text);
+}
+
+void MainWindow::updateConnectionButtonStyle() {
+    const bool dark = m_themeCombo->currentData().toString() == "dark";
+    const QString background = m_isConnected
+        ? (dark ? "#713b3b" : "#963d3d")
+        : (dark ? "#365b43" : "#2e683e");
+    m_connectBtn->setStyleSheet(
+        QString("background-color: %1; color: %2; font-weight: bold;")
+            .arg(background, dark ? "#dce3de" : "#f4f6f5"));
+}
+
+void MainWindow::applyTheme() {
+    const bool dark = m_themeCombo->currentData().toString() == "dark";
+    QPalette theme;
+    theme.setColor(QPalette::Window, QColor(dark ? "#2d3136" : "#efefef"));
+    theme.setColor(QPalette::WindowText, QColor(dark ? "#c5c9ce" : "#30343b"));
+    theme.setColor(QPalette::Base, QColor(dark ? "#24272b" : "#fafafa"));
+    theme.setColor(QPalette::AlternateBase, QColor(dark ? "#30353b" : "#e8ebee"));
+    theme.setColor(QPalette::Text, theme.color(QPalette::WindowText));
+    theme.setColor(QPalette::Button, theme.color(QPalette::Window));
+    theme.setColor(QPalette::ButtonText, theme.color(QPalette::WindowText));
+    theme.setColor(QPalette::ToolTipBase, theme.color(QPalette::Window));
+    theme.setColor(QPalette::ToolTipText, theme.color(QPalette::WindowText));
+    theme.setColor(QPalette::Highlight, QColor(dark ? "#425d78" : "#c2d8ed"));
+    theme.setColor(QPalette::HighlightedText, QColor(dark ? "#e0e4e8" : "#202a34"));
+    theme.setColor(QPalette::Link, QColor(dark ? "#94b9dc" : "#285c8c"));
+    theme.setColor(QPalette::PlaceholderText, QColor(dark ? "#969ca4" : "#636972"));
+    theme.setColor(QPalette::Light, QColor(dark ? "#454b53" : "#ffffff"));
+    theme.setColor(QPalette::Midlight, QColor(dark ? "#383e45" : "#e3e6e9"));
+    theme.setColor(QPalette::Mid, QColor(dark ? "#202327" : "#b7bdc4"));
+    theme.setColor(QPalette::Dark, QColor(dark ? "#191b1e" : "#9299a2"));
+    theme.setColor(QPalette::Shadow, QColor(dark ? "#141619" : "#6b727b"));
+    for (QPalette::ColorRole role : {QPalette::WindowText, QPalette::Text,
+                                    QPalette::ButtonText}) {
+        theme.setColor(QPalette::Disabled, role, QColor(dark ? "#858b93" : "#767d86"));
+    }
+    QApplication::setPalette(theme);
+    m_terminalDisplay->setPalette(theme);
+    updateConnectionButtonStyle();
+
+    // Recolour loaded text in place; rebuilding would reset streaming decoders.
+    QList<QTextCursor> fragments;
+    for (QTextBlock block = m_terminalDisplay->document()->begin();
+         block.isValid(); block = block.next()) {
+        for (auto it = block.begin(); !it.atEnd(); ++it) {
+            const QTextFragment fragment = it.fragment();
+            if (!fragment.isValid()) continue;
+            QTextCursor cursor(m_terminalDisplay->document());
+            cursor.setPosition(fragment.position());
+            cursor.setPosition(fragment.position() + fragment.length(), QTextCursor::KeepAnchor);
+            fragments.append(cursor);
+        }
+    }
+    const int scrollPosition = m_terminalDisplay->verticalScrollBar()->value();
+    const bool loadingHistory = m_loadingHistoryPage;
+    m_loadingHistoryPage = true;
+    QTextCursor editCursor(m_terminalDisplay->document());
+    editCursor.beginEditBlock();
+    for (QTextCursor &cursor : fragments) {
+        QTextCharFormat format;
+        format.setForeground(terminalTextColor(
+            cursor.charFormat().property(QTextFormat::UserProperty).toString()));
+        cursor.mergeCharFormat(format);
+    }
+    editCursor.endEditBlock();
+    m_terminalDisplay->verticalScrollBar()->setValue(scrollPosition);
+    m_loadingHistoryPage = loadingHistory;
 }
 
 void MainWindow::refreshPorts() {
@@ -335,8 +440,7 @@ void MainWindow::requestPortConnection(const QString &portName) {
 void MainWindow::updateConnectionStatus(bool connected, const QString &msg) {
     m_isConnected = connected;
     m_connectBtn->setText(connected ? "Disconnect" : "Connect");
-    m_connectBtn->setStyleSheet(connected ? "background-color: #f44336; color: white; font-weight: bold;" :
-                                           "background-color: #4CAF50; color: white; font-weight: bold;");
+    updateConnectionButtonStyle();
     m_sendBtn->setEnabled(connected);
     statusBar()->showMessage(msg);
     logEvent("INFO", msg.toUtf8());
@@ -1022,11 +1126,9 @@ void MainWindow::insertHistoryText(QTextCursor &cursor, const QString &text,
                                    const QString &entryType) {
     if (text.isEmpty()) return;
 
-    const QColor textColor = entryType == "TX"
-        ? QColor(Qt::darkGreen)
-        : m_terminalDisplay->palette().color(QPalette::Text);
     QTextCharFormat terminalFormat;
-    terminalFormat.setForeground(QBrush(textColor));
+    terminalFormat.setForeground(QBrush(terminalTextColor(entryType)));
+    terminalFormat.setProperty(QTextFormat::UserProperty, entryType);
 
     QTextBlockFormat blockFormat;
     blockFormat.setLineHeight(13, 4);

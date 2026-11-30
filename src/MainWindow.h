@@ -14,6 +14,7 @@
 #include <QThread>
 #include <QHash>
 #include <QQueue>
+#include <QColor>
 #include <optional>
 #include "SerialWorker.h"
 #include "PluginManager.h"
@@ -68,6 +69,9 @@ private:
     };
 
     void initUi();
+    void applyTheme();
+    void updateConnectionButtonStyle();
+    QColor terminalTextColor(const QString &entryType) const;
     void logEvent(const QString &type, const QByteArray &data, bool streaming = false);
     void enqueueRenderEntry(const LogEntry &entry, qsizetype historyIndex,
                             bool scroll = true);
@@ -100,6 +104,7 @@ private:
     QSpinBox *m_hysteresisSpin;
     QComboBox *m_decoderCombo;
     QComboBox *m_sendInput;
+    QComboBox *m_themeCombo;
 
     // Backend
     QThread *m_serialThread;
