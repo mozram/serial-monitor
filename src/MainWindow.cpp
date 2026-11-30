@@ -27,6 +27,93 @@
 #include <QDebug>
 #include <QApplication>
 #include <QSettings>
+#include <array>
+
+namespace {
+
+constexpr int EntryTypeProperty = QTextFormat::UserProperty;
+constexpr int AnsiColorProperty = QTextFormat::UserProperty + 1;
+constexpr int AnsiDimProperty = QTextFormat::UserProperty + 2;
+constexpr int AnsiBoldProperty = QTextFormat::UserProperty + 3;
+
+struct StyledTextRun {
+    QString text;
+    int ansiColor = -1;
+    bool dim = false;
+    bool bold = false;
+};
+
+QVector<StyledTextRun> parseAnsiSgr(const QString &text) {
+    QVector<StyledTextRun> runs;
+    QString runText;
+    runText.reserve(text.size());
+    int ansiColor = -1;
+    bool dim = false;
+    bool bold = false;
+
+    const auto flushRun = [&]() {
+        if (runText.isEmpty()) return;
+        if (!runs.isEmpty() && runs.last().ansiColor == ansiColor
+            && runs.last().dim == dim && runs.last().bold == bold) {
+            runs.last().text.append(runText);
+        } else {
+            runs.append({runText, ansiColor, dim, bold});
+        }
+        runText.clear();
+    };
+
+    for (qsizetype i = 0; i < text.size();) {
+        if (text[i] != QChar(0x1b) || i + 2 >= text.size() || text[i + 1] != '[') {
+            runText.append(text[i++]);
+            continue;
+        }
+
+        qsizetype end = i + 2;
+        while (end < text.size()
+               && (text[end].isDigit() || text[end] == ';')) {
+            ++end;
+        }
+        if (end == text.size() || text[end] != 'm') {
+            runText.append(text[i++]);
+            continue;
+        }
+
+        flushRun();
+        qsizetype paramStart = i + 2;
+        for (qsizetype pos = paramStart; pos <= end; ++pos) {
+            if (pos != end && text[pos] != ';') continue;
+            int value = 0;
+            for (qsizetype digit = paramStart; digit < pos; ++digit) {
+                value = qMin(1000, value * 10 + text[digit].digitValue());
+            }
+            if (value == 0) {
+                ansiColor = -1;
+                dim = false;
+                bold = false;
+            } else if (value == 1) {
+                bold = true;
+            } else if (value == 2) {
+                dim = true;
+            } else if (value == 22) {
+                dim = false;
+                bold = false;
+            } else if (value == 39) {
+                ansiColor = -1;
+            } else if (value >= 30 && value <= 37) {
+                ansiColor = value - 30;
+            } else if (value >= 90 && value <= 97) {
+                ansiColor = value - 90 + 8;
+            }
+            paramStart = pos + 1;
+        }
+        i = end + 1;
+    }
+
+    flushRun();
+    return runs;
+}
+
+} // namespace
 
 MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
     initUi();
@@ -311,8 +398,37 @@ void MainWindow::initUi() {
             });
 }
 
-QColor MainWindow::terminalTextColor(const QString &entryType) const {
+QColor MainWindow::terminalTextColor(const QString &entryType, int ansiColor,
+                                     bool dim) const {
     const bool dark = m_themeCombo->currentData().toString() == "dark";
+    static const std::array<QColor, 16> darkAnsi = {
+        QColor("#959ba4"), QColor("#e98787"), QColor("#84c995"), QColor("#e8ca78"),
+        QColor("#83afe3"), QColor("#d09ad6"), QColor("#79c7ce"), QColor("#c5c9ce"),
+        QColor("#8a9098"), QColor("#d67b7b"), QColor("#76b485"), QColor("#d1b66d"),
+        QColor("#759bc8"), QColor("#b78abf"), QColor("#6aadb3"), QColor("#b2b6bb")
+    };
+    static const std::array<QColor, 16> darkDimAnsi = {
+        QColor("#8a9098"), QColor("#d67b7b"), QColor("#76b485"), QColor("#d1b66d"),
+        QColor("#759bc8"), QColor("#b78abf"), QColor("#6aadb3"), QColor("#b2b6bb"),
+        QColor("#8a9098"), QColor("#cc7676"), QColor("#70aa7e"), QColor("#c9ae68"),
+        QColor("#6f95c0"), QColor("#b184b8"), QColor("#64a6ac"), QColor("#aeb2b7")
+    };
+    static const std::array<QColor, 16> lightAnsi = {
+        QColor("#555c65"), QColor("#a12e32"), QColor("#2c6e3d"), QColor("#775800"),
+        QColor("#285d97"), QColor("#813c88"), QColor("#17676d"), QColor("#30343b"),
+        QColor("#6c737c"), QColor("#b53a40"), QColor("#347d48"), QColor("#806100"),
+        QColor("#356ca9"), QColor("#934b9a"), QColor("#1d7278"), QColor("#4a5058")
+    };
+    static const std::array<QColor, 16> lightDimAnsi = {
+        QColor("#6c737c"), QColor("#b53a40"), QColor("#347d48"), QColor("#806100"),
+        QColor("#356ca9"), QColor("#934b9a"), QColor("#1d7278"), QColor("#4a5058"),
+        QColor("#6c737c"), QColor("#bd454b"), QColor("#38804a"), QColor("#896a0b"),
+        QColor("#4076b1"), QColor("#9d55a4"), QColor("#287a80"), QColor("#565d66")
+    };
+    if (ansiColor >= 0 && ansiColor < 16) {
+        if (dark) return (dim ? darkDimAnsi : darkAnsi)[ansiColor];
+        return (dim ? lightDimAnsi : lightAnsi)[ansiColor];
+    }
     if (entryType == "TX") return QColor(dark ? "#91b59b" : "#27623c");
     return m_terminalDisplay->palette().color(QPalette::Text);
 }
@@ -376,8 +492,11 @@ void MainWindow::applyTheme() {
     editCursor.beginEditBlock();
     for (QTextCursor &cursor : fragments) {
         QTextCharFormat format;
+        const QTextCharFormat oldFormat = cursor.charFormat();
         format.setForeground(terminalTextColor(
-            cursor.charFormat().property(QTextFormat::UserProperty).toString()));
+        oldFormat.property(EntryTypeProperty).toString(),
+        oldFormat.property(AnsiColorProperty).toInt(),
+        oldFormat.property(AnsiDimProperty).toBool()));
         cursor.mergeCharFormat(format);
     }
     editCursor.endEditBlock();
@@ -1126,17 +1245,22 @@ void MainWindow::insertHistoryText(QTextCursor &cursor, const QString &text,
                                    const QString &entryType) {
     if (text.isEmpty()) return;
 
-    QTextCharFormat terminalFormat;
-    terminalFormat.setForeground(QBrush(terminalTextColor(entryType)));
-    terminalFormat.setProperty(QTextFormat::UserProperty, entryType);
-
     QTextBlockFormat blockFormat;
     blockFormat.setLineHeight(13, 4);
     blockFormat.setTopMargin(0);
     blockFormat.setBottomMargin(0);
 
     const int startPosition = cursor.position();
-    cursor.insertText(text, terminalFormat);
+    for (const StyledTextRun &run : parseAnsiSgr(text)) {
+        QTextCharFormat format;
+        format.setForeground(QBrush(terminalTextColor(entryType, run.ansiColor, run.dim)));
+        format.setProperty(EntryTypeProperty, entryType);
+        format.setProperty(AnsiColorProperty, run.ansiColor);
+        format.setProperty(AnsiDimProperty, run.dim);
+        format.setProperty(AnsiBoldProperty, run.bold);
+        if (run.bold) format.setFontWeight(QFont::Bold);
+        cursor.insertText(run.text, format);
+    }
     const int endPosition = cursor.position();
     QTextBlock block = cursor.document()->findBlock(startPosition);
     while (block.isValid() && block.position() <= endPosition) {
@@ -1297,7 +1421,13 @@ void MainWindow::exportLogs() {
                 && entry.decodedDecoder == decoderName
             ? entry.decodedText
             : QString();
-        out << formatEntryText(entry, hexMode, decoderName, decodedText, lineOpen);
+        const QString formatted = formatEntryText(
+            entry, hexMode, decoderName, decodedText, lineOpen);
+        QString plainText;
+        for (const StyledTextRun &run : parseAnsiSgr(formatted)) {
+            plainText.append(run.text);
+        }
+        out << plainText;
         if (out.status() != QTextStream::Ok) break;
     }
     out.flush();

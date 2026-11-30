@@ -7,6 +7,7 @@ A high-performance C++ implementation of the Serial Terminal with Python plugin 
 - **High-Performance**: Non-blocking multi-threaded serial capture.
 - **Precision Alignment**: Fixed 13px line-height for consistent terminal rendering.
 - **Python Plugins**: Extend the terminal with custom Python decoders for real-time data analysis.
+- **ANSI-Colored Decoder Output**: ANSI SGR colors from decoder plugins are rendered as theme-aware text runs, without HTML conversion.
 - **Dynamic Rendering**: Chunked re-rendering of session history when toggling Hex/Text or changing decoders.
 - **Cross-Platform**: Support for Linux, macOS, and Windows.
 - **Smart Auto-scroll**: Intelligently pauses scrolling when inspecting historical data.
@@ -45,6 +46,8 @@ ctest --test-dir build --output-on-failure
 ```
 
 Tests require Qt 6's Test component and run headlessly with an isolated settings directory.
+
+Run the Python decoder tests with `python3 -m unittest discover -s tests -p 'test_*.py'`.
 
 ### Command-line Port
 Connect directly to a device path without adding it to the detected-port list:

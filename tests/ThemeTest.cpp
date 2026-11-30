@@ -150,6 +150,56 @@ private slots:
         verifyTextColours(terminal, true);
     }
 
+    void ansiColorsRenderAsThemeAwareTextRuns() {
+        MainWindow window;
+        auto *theme = window.findChild<QComboBox *>("themeCombo");
+        auto *terminal = window.findChild<QPlainTextEdit *>();
+        QVERIFY(theme);
+        QVERIFY(terminal);
+        theme->setCurrentIndex(theme->findData("dark"));
+
+        QTextCursor cursor(terminal->document());
+        window.insertHistoryText(
+            cursor,
+            QString::fromUtf8("\x1b[91mred\x1b[0m plain \x1b[2;96mdim cyan\x1b[0m\n"),
+            "RX");
+        QCOMPARE(terminal->toPlainText(), QString("red plain dim cyan\n"));
+
+        const auto colorAt = [terminal](int position) {
+            QTextCursor cursor(terminal->document());
+            cursor.setPosition(position);
+            return cursor.charFormat();
+        };
+        const QTextCharFormat red = colorAt(0);
+        const QTextCharFormat plain = colorAt(4);
+        const QTextCharFormat dimCyan = colorAt(11);
+        QCOMPARE(red.property(QTextFormat::UserProperty + 1).toInt(), 9);
+        QCOMPARE(plain.property(QTextFormat::UserProperty + 1).toInt(), -1);
+        QCOMPARE(dimCyan.property(QTextFormat::UserProperty + 1).toInt(), 14);
+        QVERIFY(dimCyan.property(QTextFormat::UserProperty + 2).toBool());
+        QVERIFY(red.foreground().color() != plain.foreground().color());
+
+        const QColor darkRed = red.foreground().color();
+        for (const QString &mode : {QString("dark"), QString("light")}) {
+            theme->setCurrentIndex(theme->findData(mode));
+            const QTextCharFormat themedRed = colorAt(0);
+            QCOMPARE(themedRed.property(QTextFormat::UserProperty + 1).toInt(), 9);
+            QVERIFY(themedRed.foreground().color() != plain.foreground().color());
+            if (mode == "light") {
+                QVERIFY(themedRed.foreground().color() != darkRed);
+            }
+            for (int ansiColor = 0; ansiColor < 16; ++ansiColor) {
+                for (bool dim : {false, true}) {
+                    const QColor color = window.terminalTextColor("RX", ansiColor, dim);
+                    QVERIFY2(contrast(color, terminal->palette().color(QPalette::Base)) >= 4.5,
+                             qPrintable(QString("ANSI color %1 lacks contrast in %2 mode.")
+                                            .arg(ansiColor).arg(mode)));
+                }
+            }
+        }
+        QCOMPARE(terminal->toPlainText(), QString("red plain dim cyan\n"));
+    }
+
     void preferenceSurvivesWindowRecreation() {
         {
             MainWindow window;

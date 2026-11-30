@@ -55,6 +55,8 @@ private slots:
     void clearTerminal();
 
 private:
+    friend class ThemeTest;
+
     struct PendingRenderEntry {
         LogEntry entry;
         qsizetype historyIndex = -1;
@@ -71,7 +73,8 @@ private:
     void initUi();
     void applyTheme();
     void updateConnectionButtonStyle();
-    QColor terminalTextColor(const QString &entryType) const;
+    QColor terminalTextColor(const QString &entryType, int ansiColor = -1,
+                             bool dim = false) const;
     void logEvent(const QString &type, const QByteArray &data, bool streaming = false);
     void enqueueRenderEntry(const LogEntry &entry, qsizetype historyIndex,
                             bool scroll = true);
